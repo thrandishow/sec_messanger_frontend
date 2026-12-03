@@ -5,6 +5,7 @@ mod api;
 mod model;
 #[cfg(windows)]
 mod preferences;
+mod qa_receipts;
 mod receipts;
 mod worker;
 #[cfg(windows)]

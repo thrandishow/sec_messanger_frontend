@@ -10,6 +10,7 @@ use tokio_tungstenite::{MaybeTlsStream, accept_async, client_async};
 #[derive(Default)]
 struct Fixture {
     revoked: bool,
+    reject_read: bool,
     calls: Vec<String>,
     reads: Vec<Value>,
 }
@@ -31,29 +32,37 @@ async fn serve_http(listener: TcpListener, fixture: Arc<Mutex<Fixture>>) {
             .unwrap_or(0);
         let mut bytes = vec![0; len];
         reader.read_exact(&mut bytes).await.unwrap();
-        let value = {
+        let (status, value) = {
             let mut s = fixture.lock().unwrap();
             s.calls.push(path.to_owned());
             if path == "/api/messages/read" {
                 s.reads.push(serde_json::from_slice(&bytes).unwrap());
             }
-            match path {
-                "/api/directory" => {
-                    json!({"departments":[], "channels":if s.revoked {json!([])} else {json!([{"channel":"#quiet","name":"News","kind":"channel","department":null,"canWrite":false}])}, "users":[]})
-                }
-                "/api/history?target=%23quiet" => {
-                    json!({"messages":[{"id":42,"from":"bob","time":"now","text":"only this message"},{"id":43,"from":"bob","time":"now","text":"never mark this one"}]})
-                }
-                "/api/messages/activity" => {
-                    json!({"messages":[{"id":42,"readCount":0,"readByMe":false,"reactions":[]}]})
-                }
-                "/api/messages/42/activity" => json!({"readers":[],"reactions":[]}),
-                "/api/messages/read" | "/api/messages/42/reaction" => Value::Null,
-                _ => panic!("unexpected network request: {path}"),
-            }
+            let status = if path == "/api/messages/read" && s.reject_read {
+                "403 Forbidden"
+            } else {
+                "200 OK"
+            };
+            (
+                status,
+                match path {
+                    "/api/directory" => {
+                        json!({"departments":[], "channels":if s.revoked {json!([])} else {json!([{"channel":"#quiet","name":"News","kind":"channel","department":null,"canWrite":false}])}, "users":[]})
+                    }
+                    "/api/history?target=%23quiet" => {
+                        json!({"messages":[{"id":42,"from":"bob","time":"now","text":"only this message"},{"id":43,"from":"bob","time":"now","text":"never mark this one"}]})
+                    }
+                    "/api/messages/activity" => {
+                        json!({"messages":[{"id":42,"readCount":0,"readByMe":false,"reactions":[]}]})
+                    }
+                    "/api/messages/42/activity" => json!({"readers":[],"reactions":[]}),
+                    "/api/messages/read" | "/api/messages/42/reaction" => Value::Null,
+                    _ => panic!("unexpected network request: {path}"),
+                },
+            )
         };
         let body = value.to_string();
-        stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        stream.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
     }
 }
 
@@ -232,6 +241,17 @@ async fn socket_changes_reconcile_access_and_never_implicitly_write_receipts() {
             state.lock().unwrap().reads,
             [json!({"ids":[42]}), json!({"ids":[42,43]})]
         );
+        // Exercise the real failed POST branch, not an empty proof or a fabricated ack.
+        state.lock().unwrap().reject_read = true;
+        commands
+            .send(Command::VisibleRead(
+                "#quiet".into(),
+                scope,
+                92,
+                Box::new(|| vec![43]),
+            ))
+            .unwrap();
+        expect!(Event::VisibleReadDone(92, Err(_)));
         state.lock().unwrap().revoked = true;
         frame!(json!({"type":"directory_changed"}));
         expect!(Event::Directory(d,_) if !d.contains("#quiet"));
@@ -278,7 +298,7 @@ async fn socket_changes_reconcile_access_and_never_implicitly_write_receipts() {
             .iter()
             .filter(|p| p.as_str() == "/api/messages/read")
             .count(),
-        2
+        3
     );
     assert_eq!(
         calls

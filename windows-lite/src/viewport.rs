@@ -1,5 +1,6 @@
 //! Visibility checks for our standard, Unicode, word-wrapped Win32 EDIT controls.
 //! No screenshots, accessibility services, content from other windows or persistent telemetry.
+use crate::qa_receipts::Code;
 use crate::receipts::{BATCH, Body, Evidence, Lines, Rect, clear_of, same_pixel};
 use std::{
     mem::{size_of, zeroed},
@@ -45,6 +46,13 @@ unsafe extern "system" fn display_event(
     });
     0
 }
+pub fn power_reason(power: u64) -> Code {
+    if power == 0 {
+        Code::PowerUnknown
+    } else {
+        Code::PowerNotOn
+    }
+}
 pub fn display() -> u64 {
     DISPLAY.load(Ordering::Acquire)
 }
@@ -55,7 +63,7 @@ pub struct Notifications {
     power: *mut std::ffi::c_void,
 }
 impl Notifications {
-    pub fn start(main: HWND, clock: HWND) -> Option<Self> {
+    pub fn start(main: HWND, clock: HWND) -> Result<Self, Code> {
         unsafe {
             let mut recipient = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
                 Callback: Some(display_event),
@@ -63,7 +71,7 @@ impl Notifications {
             };
             let mut power = null_mut();
             if WTSRegisterSessionNotification(main.cast(), NOTIFY_FOR_THIS_SESSION) == 0 {
-                return None;
+                return Err(Code::SessionHook);
             }
             if PowerSettingRegisterNotification(
                 &GUID_SESSION_DISPLAY_STATUS,
@@ -73,10 +81,12 @@ impl Notifications {
             ) != 0
             {
                 WTSUnRegisterSessionNotification(main.cast());
-                return None;
+                return Err(Code::PowerHook);
             }
             let registered = Self { main, clock, power };
-            (SetTimer(clock, TIMER, 200, None) != 0).then_some(registered)
+            (SetTimer(clock, TIMER, 200, None) != 0)
+                .then_some(registered)
+                .ok_or(Code::TimerStart)
         }
     }
 }
@@ -251,12 +261,12 @@ fn cloaked(w: HWND) -> Option<bool> {
             .then_some(value != 0)
     }
 }
-fn active_desktop(w: HWND) -> bool {
+fn active_desktop(w: HWND) -> Result<(), Code> {
     unsafe {
         let mut pid = 0;
         let tid = GetWindowThreadProcessId(w, &mut pid);
         if tid == 0 || pid != std::process::id() {
-            return false;
+            return Err(Code::Process);
         }
         let mut receives = 0i32;
         let mut len = 0;
@@ -268,9 +278,11 @@ fn active_desktop(w: HWND) -> bool {
             &mut len,
         ) == 0
             || len != 4
-            || receives == 0
         {
-            return false;
+            return Err(Code::DesktopQuery);
+        }
+        if receives == 0 {
+            return Err(Code::DesktopInput);
         }
         let mut buf = null_mut();
         let mut bytes = 0;
@@ -283,19 +295,30 @@ fn active_desktop(w: HWND) -> bool {
         ) == 0
             || buf.is_null()
         {
-            return false;
+            return Err(Code::SessionQuery);
         }
         let active = bytes == 4 && std::ptr::read_unaligned(buf.cast::<i32>()) == WTSActive;
         WTSFreeMemory(buf.cast());
         let mut info: GUITHREADINFO = zeroed();
         info.cbSize = size_of::<GUITHREADINFO>() as u32;
-        active
-            && GetGUIThreadInfo(tid, &mut info) != 0
-            && info.hwndActive == w
-            && info.hwndCapture.is_null()
-            && (info.flags
-                & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE))
-                == 0
+        if !active {
+            return Err(Code::SessionInactive);
+        }
+        if GetGUIThreadInfo(tid, &mut info) == 0 {
+            return Err(Code::GuiQuery);
+        }
+        if info.hwndActive != w {
+            return Err(Code::GuiActive);
+        }
+        if !info.hwndCapture.is_null() {
+            return Err(Code::GuiCapture);
+        }
+        if info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)
+            != 0
+        {
+            return Err(Code::GuiMode);
+        }
+        Ok(())
     }
 }
 // WindowFromPoint alone skips disabled/transparent/static controls. Veto every
@@ -332,45 +355,66 @@ impl Surface {
     pub fn foreground(self) -> bool {
         unsafe { GetForegroundWindow() as usize == self.top }
     }
-    fn frame(self) -> Option<(Rect, Rect)> {
+    fn frame(self) -> Result<(Rect, Rect), Code> {
         unsafe {
             let (owner, w, edit) = (self.owner as HWND, self.top as HWND, self.edit as HWND);
-            if display() & 1 == 0
-                || !self.foreground()
-                || GetAncestor(edit, GA_PARENT) != w
-                || IsWindowVisible(owner) == 0
+            let power = display();
+            if power & 1 == 0 {
+                return Err(power_reason(power));
+            }
+            if !self.foreground() {
+                return Err(Code::Foreground);
+            }
+            if GetAncestor(edit, GA_PARENT) != w {
+                return Err(Code::Parent);
+            }
+            if IsWindowVisible(owner) == 0
                 || IsIconic(owner) != 0
                 || IsIconic(w) != 0
                 || IsWindowVisible(edit) == 0
-                || IsWindowEnabled(w) == 0
-                || IsWindowEnabled(edit) == 0
-                || cloaked(w) != Some(false)
-                || !active_desktop(w)
-                || GetUpdateRect(edit, null_mut(), 0) != 0
             {
-                return None;
+                return Err(Code::Visibility);
+            }
+            if IsWindowEnabled(w) == 0 || IsWindowEnabled(edit) == 0 {
+                return Err(Code::Enabled);
+            }
+            if cloaked(w) != Some(false) {
+                return Err(Code::Cloak);
+            }
+            active_desktop(w)?;
+            if GetUpdateRect(edit, null_mut(), 0) != 0 {
+                return Err(Code::Paint);
             }
             let style = GetWindowLongW(edit, GWL_STYLE) as u32;
             if IsWindowUnicode(edit) == 0
                 || style & ES_MULTILINE == 0
                 || style & (WS_HSCROLL | ES_AUTOHSCROLL) != 0
             {
-                return None;
+                return Err(Code::EditStyle);
             }
-            let (left, top) = unpack(send(w, FORMAT_POINT, 0, 0)?)?;
-            let (right, bottom) = unpack(send(w, FORMAT_POINT, 1, 0)?)?;
+            let point = |which| {
+                send(w, FORMAT_POINT, which, 0)
+                    .and_then(unpack)
+                    .ok_or(Code::FormatReply)
+            };
+            let (left, top) = point(0)?;
+            let (right, bottom) = point(1)?;
             let format = Rect {
                 left,
                 top,
                 right,
                 bottom,
             };
-            if !client(edit)?.contains(format) {
-                return None;
+            if !client(edit).ok_or(Code::EditBounds)?.contains(format) {
+                return Err(Code::EditBounds);
             }
-            let area = screen(edit, format)?;
-            if !screen(w, client(w)?)?.contains(area) {
-                return None;
+            let area = screen(edit, format).ok_or(Code::EditBounds)?;
+            if !client(w)
+                .and_then(|r| screen(w, r))
+                .ok_or(Code::TopBounds)?
+                .contains(area)
+            {
+                return Err(Code::TopBounds);
             }
             let native = RECT {
                 left: area.left,
@@ -384,10 +428,14 @@ impl Surface {
             if mon.is_null()
                 || GetMonitorInfoW(mon, &mut info) == 0
                 || !rect(info.rcMonitor).contains(area)
-                || !clear_above(w, null_mut(), area)
-                || !clear_above(edit, w, area)
             {
-                return None;
+                return Err(Code::Monitor);
+            }
+            if !clear_above(w, null_mut(), area) {
+                return Err(Code::TopCover);
+            }
+            if !clear_above(edit, w, area) {
+                return Err(Code::ChildCover);
             }
             for (x, y) in [
                 (area.left, area.top),
@@ -399,42 +447,52 @@ impl Surface {
                 let mut p = POINT { x, y };
                 let physical = (LogicalToPhysicalPointForPerMonitorDPI(edit, &mut p) != 0)
                     .then_some((p.x, p.y));
-                if !same_pixel((x, y), physical)
-                    || WindowFromPhysicalPoint(p) != edit
-                    || WindowFromPoint(POINT { x, y }) != edit
-                {
-                    return None;
+                if !same_pixel((x, y), physical) {
+                    return Err(Code::Dpi);
+                }
+                if WindowFromPhysicalPoint(p) != edit {
+                    return Err(Code::PhysicalHit);
+                }
+                if WindowFromPoint(POINT { x, y }) != edit {
+                    return Err(Code::LogicalHit);
                 }
             }
-            Some((area, format))
+            Ok((area, format))
         }
     }
-    pub fn sample(self, len: usize, spans: &[Body]) -> Option<Evidence> {
-        if spans.is_empty() || len >= u16::MAX as usize {
-            return None;
+    pub fn sample(self, len: usize, spans: &[Body]) -> Result<Evidence, Code> {
+        if spans.is_empty() {
+            return Err(Code::NoCandidates);
+        }
+        if len >= u16::MAX as usize {
+            return Err(Code::TextLimit);
         }
         let (screen, format) = self.frame()?;
         let w = self.edit as HWND;
-        if send(w, WM_GETTEXTLENGTH, 0, 0)? != len {
-            return None;
+        if send(w, WM_GETTEXTLENGTH, 0, 0) != Some(len) {
+            return Err(Code::TextLength);
         }
-        let first_line = send(w, EM_GETFIRSTVISIBLELINE, 0, 0)?;
-        let lower = send(w, EM_LINEINDEX, first_line, 0)?;
-        let upper = hit(w, (format.right - 1, format.bottom - 1))?;
+        let first_line = send(w, EM_GETFIRSTVISIBLELINE, 0, 0).ok_or(Code::VisibleRange)?;
+        let lower = send(w, EM_LINEINDEX, first_line, 0).ok_or(Code::VisibleRange)?;
+        let upper = hit(w, (format.right - 1, format.bottom - 1)).ok_or(Code::VisibleRange)?;
         let pos = |n| unpack(send(w, EM_POSFROMCHAR, n, 0)?);
         let mut bodies = Vec::new();
+        let mut rejected = Code::BodyRange;
         for b in spans
             .iter()
             .filter(|b| lower <= b.start && b.end <= upper && b.end + 2 < len)
         {
-            let first = pos(b.start)?;
-            let end = pos(b.end)?;
-            let next = pos(b.end + 2)?;
+            let first = pos(b.start).ok_or(Code::CharPosition)?;
+            let end = pos(b.end).ok_or(Code::CharPosition)?;
+            let next = pos(b.end + 2).ok_or(Code::CharPosition)?;
             if first.1 < format.top || end.1 >= format.bottom || next.1 > format.bottom {
+                if rejected == Code::BodyRange {
+                    rejected = Code::LineBounds;
+                }
                 continue;
             }
-            let first_hit = hit(w, first)?;
-            let end_hit = hit(w, end)?;
+            let first_hit = hit(w, first).ok_or(Code::CharHit)?;
+            let end_hit = hit(w, end).ok_or(Code::CharHit)?;
             let evidence = Lines {
                 first,
                 end,
@@ -447,9 +505,17 @@ impl Surface {
                 if bodies.len() == BATCH {
                     break;
                 }
+            } else {
+                rejected = Code::LineProof;
             }
         }
-        (!bodies.is_empty() && self.frame() == Some((screen, format))).then_some(Evidence {
+        if bodies.is_empty() {
+            return Err(rejected);
+        }
+        if self.frame()? != (screen, format) {
+            return Err(Code::FrameChanged);
+        }
+        Ok(Evidence {
             edit: self.edit,
             screen,
             format,

@@ -1,0 +1,158 @@
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class WinSmoke {
+    [DllImport("user32", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+    [DllImport("user32", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32")] public static extern bool ShowWindow(IntPtr w,int how);
+    [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w);
+    [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] public static extern bool IsIconic(IntPtr w);
+    [StructLayout(LayoutKind.Sequential)] public struct Rect {
+        public int l,t,r,b;
+        public Rect(int l,int t,int r,int b) { this.l=l; this.t=t; this.r=r; this.b=b; }
+        public bool Contains(Rect a) { return a.l<a.r && a.t<a.b && l<=a.l && t<=a.t && r>=a.r && b>=a.b; }
+        public override string ToString() { return String.Format("{0},{1},{2},{3}",l,t,r,b); }
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Point { public int x,y; public Point(int x,int y){this.x=x;this.y=y;} }
+    [StructLayout(LayoutKind.Sequential)] struct Mon { public int size; public Rect monitor,work; public uint flags; }
+    [DllImport("user32")] static extern IntPtr MonitorFromWindow(IntPtr w,uint flags);
+    [DllImport("user32", EntryPoint="GetMonitorInfoW")] static extern bool MonitorInfo(IntPtr mon,ref Mon info);
+    [DllImport("user32")] static extern bool SetWindowPos(IntPtr w,IntPtr after,int x,int y,int cx,int cy,uint flags);
+    [DllImport("user32")] static extern bool GetClientRect(IntPtr w,out Rect r);
+    [DllImport("user32")] static extern bool ClientToScreen(IntPtr w,ref Point p);
+    [DllImport("user32")] static extern IntPtr WindowFromPoint(Point p);
+    [DllImport("user32")] static extern bool IsWindow(IntPtr w);
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
+    [DllImport("user32", EntryPoint="SendMessageTimeoutW")] static extern IntPtr GetFormat(IntPtr w,uint msg,IntPtr wp,out Rect rect,uint flags,uint timeout,out IntPtr result);
+    [DllImport("user32")] static extern bool GetWindowRect(IntPtr w,out Rect r);
+    [DllImport("user32", CharSet=CharSet.Unicode)] static extern IntPtr CreateWindowEx(int ex,string cls,string title,uint style,int x,int y,int width,int height,IntPtr parent,IntPtr menu,IntPtr instance,IntPtr param);
+    [DllImport("user32",SetLastError=true)] static extern bool DestroyWindow(IntPtr w);
+    public static int CoverDestroyed { get; private set; } = -1;
+    static Mon Monitor(IntPtr w) {
+        var info=new Mon {size=Marshal.SizeOf(typeof(Mon))};
+        if(!MonitorInfo(MonitorFromWindow(w,2),ref info)) throw new Exception("monitor_query");
+        return info;
+    }
+    public static Rect Fit(Rect r, Rect work) {
+        int width=Math.Min(r.r-r.l,work.r-work.l), height=Math.Min(r.b-r.t,work.b-work.t);
+        int x=Math.Max(work.l,Math.Min(r.l,work.r-width)), y=Math.Max(work.t,Math.Min(r.t,work.b-height));
+        return new Rect(x,y,x+width,y+height);
+    }
+    public static void FitWindow(IntPtr w) {
+        Rect work=Monitor(w).work, r;
+        if(!GetWindowRect(w,out r)) throw new Exception("window_rect");
+        if(work.Contains(r)) return;
+        Rect dest=Fit(r,work);
+        // SWP_NOZORDER | SWP_NOACTIVATE. Do not topmost the chat or move any other window.
+        if(!SetWindowPos(w,IntPtr.Zero,dest.l,dest.t,dest.r-dest.l,dest.b-dest.t,0x14) ||
+            !GetWindowRect(w,out r) || !work.Contains(r)) throw new Exception("window_fit work="+work+" window="+r);
+    }
+    static bool FormatBounds(IntPtr edit,out Rect format,out Rect screen) {
+        screen=new Rect(); IntPtr ignored;
+        if(GetFormat(edit,0xB2,IntPtr.Zero,out format,2,1500,out ignored)==IntPtr.Zero) return false; // EM_GETRECT
+        Point a=new Point(format.l,format.t), b=new Point(format.r,format.b);
+        if(!ClientToScreen(edit,ref a) || !ClientToScreen(edit,ref b)) return false;
+        screen=new Rect(a.x,a.y,b.x,b.y); return true;
+    }
+    // One synchronous managed call owns the entire native lifetime, including on exceptions.
+    public static void WithCover(IntPtr edit, Action covered) {
+        Rect format,r; if (!FormatBounds(edit,out format,out r)) throw new Exception("cover_edit_rect");
+        // A narrow nonactivating topmost window between the five hit-test points.
+        IntPtr w=CreateWindowEx(0x08000008,"STATIC","",0x90000004u,r.l+(r.r-r.l)/3,r.t+15,7,23,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+        if(w==IntPtr.Zero) throw new Exception("cover_create");
+        CoverDestroyed=0;
+        try {
+            Rect cover;
+            if(!IsWindowVisible(w) || !GetWindowRect(w,out cover) || !r.Contains(cover)) throw new Exception("cover_placement");
+            covered();
+        } finally {
+            bool destroyed=DestroyWindow(w);
+            int error=destroyed ? 0 : Marshal.GetLastWin32Error();
+            bool exists=IsWindow(w); // On the creating OS thread, immediately after DestroyWindow.
+            if(!destroyed || exists) throw new Exception("cover_destroy error="+error+" exists="+exists);
+            CoverDestroyed=1;
+        }
+    }
+    public static void ShowBody(IntPtr edit,string text) {
+        int offset=Read(edit).IndexOf(text,StringComparison.Ordinal); if(offset<0) throw new Exception("Missing body");
+        IntPtr line,r; if(Msg(edit,0xC9,(IntPtr)offset,IntPtr.Zero,2,1500,out line)==IntPtr.Zero) throw new Exception("No native body line");
+        int delta=line.ToInt32()-2-Number(edit,0xCE).ToInt32();
+        if(Msg(edit,0xB6,IntPtr.Zero,(IntPtr)delta,2,1500,out r)==IntPtr.Zero)throw new Exception("Cannot scroll to body");
+    }
+    // Independent black-box probe: only standard EDIT messages, no receipt/client hooks.
+    public class BodyProbe {
+        public bool foreground, restored, onMonitor, hit, full, ready;
+        public int first=-1, line=-1, x=-1, y=-1, endX=-1, endY=-1, nextY=-1;
+        public Rect format, screen, monitor;
+        public override string ToString() {
+            return $"foreground={foreground} restored={restored} first={first} line={line} start={x},{y} end={endX},{endY} nextY={nextY} format={format} screen={screen} monitor={monitor} onMonitor={onMonitor} hit={hit} full={full}";
+        }
+    }
+    public static bool FullBody(Rect f,int x,int y,int endX,int endY,int nextY) {
+        return x>=f.l && x<f.r && endX>=f.l && endX<f.r && y>=f.t && y<=endY && endY<nextY && nextY<=f.b;
+    }
+    static int Query(IntPtr w,uint msg,int index) {
+        IntPtr result;
+        return Msg(w,msg,(IntPtr)index,IntPtr.Zero,2,1500,out result)==IntPtr.Zero ? -1 : unchecked((int)result.ToInt64());
+    }
+    static bool Position(IntPtr edit,int index,out int x,out int y) {
+        int n=Query(edit,0xD6,index); // EM_POSFROMCHAR: signed client coordinates in two WORDs.
+        x=unchecked((short)n); y=unchecked((short)(n>>16)); return n!=-1;
+    }
+    public static BodyProbe Probe(IntPtr top,IntPtr edit,uint pid,string text) {
+        var p=new BodyProbe();
+        if(!Owned(top,pid) || !Owned(edit,pid)) return p;
+        p.foreground=GetForegroundWindow()==top;
+        p.restored=!IsIconic(top) && IsWindowVisible(top) && IsWindowVisible(edit);
+        p.monitor=Monitor(top).monitor;
+        Rect client;
+        if(!GetClientRect(edit,out client) || !FormatBounds(edit,out p.format,out p.screen)) return p;
+        p.onMonitor=p.monitor.Contains(p.screen);
+        // Both fixture transcripts end each body with CRLF CRLF; offsets are UTF-16 code units.
+        int start=Read(edit).IndexOf(text+"\r\n\r\n",StringComparison.Ordinal);
+        if(start<0) return p;
+        int end=start+text.Length, unused;
+        p.first=Query(edit,0xCE,0); p.line=Query(edit,0xC9,start);
+        if(!Position(edit,start,out p.x,out p.y) || !Position(edit,end,out p.endX,out p.endY) ||
+            !Position(edit,end+2,out unused,out p.nextY)) return p;
+        p.full=p.first>=0 && p.line>=p.first && client.Contains(p.format) && FullBody(p.format,p.x,p.y,p.endX,p.endY,p.nextY);
+        var firstPixel=new Point(p.x,p.y); var lastPixel=new Point(Math.Max(p.format.l,p.endX-1),p.nextY-1);
+        p.hit=ClientToScreen(edit,ref firstPixel) && ClientToScreen(edit,ref lastPixel) &&
+              WindowFromPoint(firstPixel)==edit && WindowFromPoint(lastPixel)==edit;
+        p.ready=p.foreground && p.restored && p.onMonitor && p.full && p.hit;
+        return p;
+    }
+    public static bool SelectMessage(IntPtr parent,string prefix) {
+        foreach(var c in Children(parent,"ComboBox")) {
+            IntPtr i,chosen; if(Set(c,0x14C,(IntPtr)(-1),prefix,2,1500,out i)==IntPtr.Zero || i.ToInt64()<0) continue;
+            if(Msg(c,0x14E,i,IntPtr.Zero,2,1500,out chosen)!=IntPtr.Zero && chosen==i)return true;
+        } return false;
+    }
+    [DllImport("user32")] public static extern bool IsWindowEnabled(IntPtr w);
+    [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr w);
+    [DllImport("user32", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW")] static extern IntPtr Msg(IntPtr w, uint m, IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW")] static extern IntPtr Get(IntPtr w, uint m, IntPtr wp, StringBuilder text, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW")] static extern IntPtr Set(IntPtr w, uint m, IntPtr wp, string text, uint flags, uint timeout, out IntPtr result);
+    public static bool Owned(IntPtr w,uint pid) {
+        uint owner; return w!=IntPtr.Zero && GetWindowThreadProcessId(w,out owner)!=0 && owner==pid;
+    }
+    public static IntPtr ByTitle(string title,uint pid) {
+        IntPtr w=FindWindow(null,title); return Owned(w,pid) ? w : IntPtr.Zero;
+    }
+    public static List<IntPtr> Children(IntPtr parent, string cls) {
+        var list = new List<IntPtr>(); IntPtr w = IntPtr.Zero;
+        while ((w = FindWindowEx(parent,w,cls,null)) != IntPtr.Zero) list.Add(w);
+        return list;
+    }
+    public static IntPtr Number(IntPtr w, uint msg) {
+        IntPtr result; Msg(w,msg,IntPtr.Zero,IntPtr.Zero,2,1500,out result); return result;
+    }
+    public static void Text(IntPtr w, string text) {
+        IntPtr r; if (Set(w,12,IntPtr.Zero,text,2,1500,out r)==IntPtr.Zero) throw new Exception("WM_SETTEXT timed out");
+    }
+    public static string Read(IntPtr w) {
+        var buf=new StringBuilder(8192); IntPtr r; Get(w,13,(IntPtr)buf.Capacity,buf,2,1500,out r); return buf.ToString();
+    }
+}

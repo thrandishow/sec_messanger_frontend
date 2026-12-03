@@ -2,6 +2,7 @@ use crate::{
     activity::{Activity, ActivityDetail},
     api::{Login, Session, Socket},
     model::*,
+    qa_receipts::{Code, Stage, record},
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
@@ -77,6 +78,7 @@ pub async fn run(mut input: UnboundedReceiver<Command>, notify: impl Fn(Event)) 
     while let Some(command) = input.recv().await {
         let Command::Login(login) = command else {
             if let Command::VisibleRead(_, _, ticket, _) = command {
+                record(Stage::Worker, Code::Offline);
                 notify(Event::VisibleReadDone(ticket, Ok(Vec::new())))
             }
             continue;
@@ -146,6 +148,7 @@ pub async fn run(mut input: UnboundedReceiver<Command>, notify: impl Fn(Event)) 
                     },
                     Command::Select(t) => target = t,
                     Command::VisibleRead(_, _, ticket, _) => {
+                        record(Stage::Worker, Code::Offline);
                         notify(Event::VisibleReadDone(ticket, Ok(Vec::new())))
                     }
                     Command::Send(..) | Command::Upload(..) => {
@@ -305,8 +308,22 @@ async fn online(
                         }
                     }
                     Command::VisibleRead(t,observed_scope,ticket,verify)=>{
-                        let ids=if ready && observed_scope==scope && t==*target && directory.contains(&t) {verify()} else {Vec::new()};
-                        let result=if !delivered.admits(&ids) {Ok(Vec::new())} else {s.mark_visible(&ids).await.map(|()| ids).map_err(detail)};
+                        let ids = if !ready || observed_scope != scope || t != *target {
+                            record(Stage::Worker, Code::Scope);
+                            Vec::new()
+                        } else if !directory.contains(&t) {
+                            record(Stage::Worker, Code::Directory);
+                            Vec::new()
+                        } else { verify() };
+                        let result = if !delivered.admits(&ids) {
+                            if !ids.is_empty() { record(Stage::Worker, Code::Delivered); }
+                            Ok(Vec::new())
+                        } else {
+                            record(Stage::Worker, Code::Submit);
+                            let reply = s.mark_visible(&ids).await;
+                            record(Stage::Worker, if reply.is_ok() { Code::Submitted } else { Code::SubmitFailed });
+                            reply.map(|()| ids).map_err(detail)
+                        };
                         note(Event::VisibleReadDone(ticket,result));
                     }
                     Command::Activity(t,id,action)=>{

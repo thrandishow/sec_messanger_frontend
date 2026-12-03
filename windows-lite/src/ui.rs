@@ -2,6 +2,7 @@ use crate::{
     activity::{Activity, EMOJI},
     api::Login,
     model::*,
+    qa_receipts::{Code, Stage, record},
     receipts::{DisplayMap, Dwell, Evidence, Lease, ReadQueue, Transcript},
     viewport::{self, Surface},
     worker::{self, Action, Command, Event as Update},
@@ -179,68 +180,79 @@ impl App {
         let now = Instant::now();
         let epoch = self.epoch.load(Ordering::Acquire);
         let display = viewport::display();
+        record(Stage::Clock, Code::Tick);
         let sampled = (|| {
             let scope = self.scope.get();
-            if scope == 0 || display & 1 == 0 {
-                return None;
+            if scope == 0 {
+                return Err(Code::Scope);
+            }
+            if display & 1 == 0 {
+                return Err(viewport::power_reason(display));
             }
             // A timer in a nested/modal message loop must not borrow a half-rendered view.
-            let s = self.state.try_borrow().ok()?;
+            let s = self.state.try_borrow().map_err(|_| Code::Borrowed)?;
             if !s.connected || !s.directory.contains(&s.target) || s.account.is_none() {
-                return None;
+                return Err(Code::Directory);
             }
-            let queue = self.receipts.try_borrow().ok()?;
+            let queue = self.receipts.try_borrow().map_err(|_| Code::Borrowed)?;
             if !queue.available(now) {
-                return None;
+                return Err(Code::QueueBusy);
             }
-            let owner = self.window.handle.hwnd()? as usize;
+            let owner = self.window.handle.hwnd().ok_or(Code::Handle)? as usize;
             let inspector = Surface {
                 owner,
-                top: self.inspector.handle.hwnd()? as usize,
-                edit: self.inspected_message.handle.hwnd()? as usize,
+                top: self.inspector.handle.hwnd().ok_or(Code::Handle)? as usize,
+                edit: self.inspected_message.handle.hwnd().ok_or(Code::Handle)? as usize,
             };
             let main = Surface {
                 owner,
                 top: owner,
-                edit: self.history.handle.hwnd()? as usize,
+                edit: self.history.handle.hwnd().ok_or(Code::Handle)? as usize,
             };
             let sample = |surface: Surface, map: &DisplayMap, revision: &AtomicU64| {
                 let spans: Vec<_> = map
-                    .spans(revision.load(Ordering::Acquire))?
+                    .spans(revision.load(Ordering::Acquire))
+                    .ok_or(Code::Map)?
                     .iter()
                     .filter(|b| !queue.seen(b.id))
                     .cloned()
                     .collect();
-                Some((surface, map.len, surface.sample(map.len, &spans)?))
+                Ok((surface, map.len, surface.sample(map.len, &spans)?))
             };
             let (surface, len, evidence) = if inspector.foreground() {
-                let p = self.panel.try_borrow().ok()?;
-                let p = p.as_ref()?;
+                let p = self.panel.try_borrow().map_err(|_| Code::Borrowed)?;
+                let p = p.as_ref().ok_or(Code::Panel)?;
                 if !s.timeline.messages.contains_key(&p.id) {
-                    return None;
+                    return Err(Code::Panel);
                 }
                 sample(inspector, &p.map, &self.panel_revision)?
             } else if main.foreground() {
-                let map = self.display_map.try_borrow().ok()?;
+                let map = self.display_map.try_borrow().map_err(|_| Code::Borrowed)?;
                 sample(main, &map, &self.main_revision)?
             } else {
-                return None;
+                return Err(Code::Foreground);
             };
             if self.epoch.load(Ordering::Acquire) != epoch || viewport::display() != display {
-                return None;
+                return Err(Code::ViewChanged);
             }
-            Some((surface, len, evidence, scope, s.target.clone()))
-        })();
+            Ok((surface, len, evidence, scope, s.target.clone()))
+        })()
+        .inspect_err(|&code| record(Stage::Ui, code))
+        .ok();
         let proof = sampled
             .as_ref()
             .map(|(_, _, e, _, _)| (epoch, display, e.clone()));
         if !self.dwell.borrow_mut().observe(now, proof) {
+            if sampled.is_some() {
+                record(Stage::Ui, Code::Dwell);
+            }
             return;
         }
         let Some((surface, len, evidence, scope, target)) = sampled else {
             return;
         };
         let Some(ticket) = self.receipts.borrow_mut().begin(now) else {
+            record(Stage::Ui, Code::QueueBusy);
             return;
         };
         let epoch_clock = self.epoch.clone();
@@ -254,7 +266,7 @@ impl App {
             sample: evidence,
             issued: now,
         };
-        self.queue(Command::VisibleRead(
+        let sent = self.queue(Command::VisibleRead(
             target,
             scope,
             ticket,
@@ -263,6 +275,7 @@ impl App {
                     || viewport::display() != display
                     || lease.expired(Instant::now())
                 {
+                    record(Stage::Worker, Code::LeaseStale);
                     return Vec::new();
                 }
                 let fresh = surface.sample(len, &spans);
@@ -271,15 +284,24 @@ impl App {
                     && lease.valid(
                         epoch_clock.load(Ordering::Acquire),
                         Instant::now(),
-                        fresh.as_ref(),
+                        fresh.as_ref().ok(),
                     )
                 {
                     spans.into_iter().map(|b| b.id).collect()
                 } else {
+                    record(Stage::Worker, fresh.err().unwrap_or(Code::LeaseMismatch));
                     Vec::new()
                 }
             }),
         ));
+        record(
+            Stage::Ui,
+            if sent {
+                Code::Dispatch
+            } else {
+                Code::DispatchFailed
+            },
+        );
     }
     fn start(&self) {
         if let Some(saved) = crate::preferences::Preferences::load() {
@@ -311,10 +333,11 @@ impl App {
             }));
         });
     }
-    fn queue(&self, c: Command) {
-        if let Some(tx) = self.tx.borrow().as_ref() {
-            let _ = tx.send(c);
-        }
+    fn queue(&self, c: Command) -> bool {
+        self.tx
+            .borrow()
+            .as_ref()
+            .is_some_and(|tx| tx.send(c).is_ok())
     }
     fn min_size(data: &nwg::EventData) {
         data.on_min_max().set_min_size(660, 400);
@@ -812,6 +835,9 @@ impl App {
     fn show_transcript(edit: &nwg::TextBox, revision: &AtomicU64, doc: Transcript) -> DisplayMap {
         edit.set_text(&doc.text);
         let exact = edit.text() == doc.text;
+        if !exact {
+            record(Stage::Ui, Code::MapText);
+        }
         doc.bind(revision.load(Ordering::Acquire), exact)
     }
     fn selected_message(&self) -> Option<i64> {
@@ -1083,11 +1109,15 @@ pub fn run() {
             // Install all lifetime/scroll/text invalidators or leave automatic receipts off.
             let notifications = (|| {
                 let watches = [
-                    (&app.window.handle, None, Some(app.history.handle.hwnd()?)),
+                    (
+                        &app.window.handle,
+                        None,
+                        Some(app.history.handle.hwnd().ok_or(Code::Handle)?),
+                    ),
                     (
                         &app.inspector.handle,
                         None,
-                        Some(app.inspected_message.handle.hwnd()?),
+                        Some(app.inspected_message.handle.hwnd().ok_or(Code::Handle)?),
                     ),
                     (&app.history.handle, Some(app.main_revision.clone()), None),
                     (
@@ -1097,9 +1127,12 @@ pub fn run() {
                     ),
                 ];
                 for (handle, revision, child) in watches {
-                    guards.push(viewport::watch(handle, app.epoch.clone(), revision, child).ok()?);
+                    guards.push(
+                        viewport::watch(handle, app.epoch.clone(), revision, child)
+                            .map_err(|_| Code::Watch)?,
+                    );
                     if !nwg::has_raw_handler(handle, viewport::WATCH_ID) {
-                        return None;
+                        return Err(Code::Watch);
                     }
                 }
                 guards.push(
@@ -1108,13 +1141,20 @@ pub fn run() {
                             app.receipt_tick();
                         }
                     })
-                    .ok()?,
+                    .map_err(|_| Code::TimerHook)?,
                 );
                 if !nwg::has_raw_handler(&app.login.handle, viewport::WATCH_ID) {
-                    return None;
+                    return Err(Code::TimerHook);
                 }
-                viewport::Notifications::start(app.window.handle.hwnd()?, app.login.handle.hwnd()?)
+                viewport::Notifications::start(
+                    app.window.handle.hwnd().ok_or(Code::Handle)?,
+                    app.login.handle.hwnd().ok_or(Code::Handle)?,
+                )
             })();
+            record(
+                Stage::Setup,
+                notifications.as_ref().err().copied().unwrap_or(Code::Ready),
+            );
             app.start();
             nwg::dispatch_thread_events();
             app.change_view();
