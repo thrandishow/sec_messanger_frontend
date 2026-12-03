@@ -3,7 +3,7 @@
 ## Лёгкая версия для Windows
 
 Для ПК с ограниченной памятью есть отдельный клиент чата на Rust с интерфейсом Win32.
-[Скачать EXE для x64 или x86](https://github.com/thrandishow/sec_messanger_frontend/releases/tag/windows-lite-v0.1.0-preview.1) · [Вход и сборка](windows-lite/README.md).
+[Скачать EXE для x64 или x86](https://github.com/thrandishow/sec_messanger_frontend/releases/tag/v0.1.0) · [Вход и сборка](windows-lite/README.md).
 
 ## Нативное приложение Flutter
 
@@ -36,6 +36,8 @@ Next.js/React, статическая сборка под Nginx. Бэкенд и
 `NEXT_PUBLIC_API_URL` нужен только при отдельном origin API. В Compose запросы
 идут на тот же origin через Nginx. Все ассеты локальные, внешних шрифтов и CDN нет.
 Проверки: `npm run check` (типы, тесты состояния и production export).
+
+В навигации общие чаты и каналы вынесены в «Вне отделов», а остальные сгруппированы по отделам. В канале поле отправки зависит от права публикации, а реакции и отметки прочтения доступны всем читателям. См. `project_back/docs/workspaces.md` для контракта API и миграции.
 
 История загружается страницами по 50 сообщений; события WS объединяются по ID.
 Документы скачиваются только после проверки прав API. HTTPS защищает транспорт,

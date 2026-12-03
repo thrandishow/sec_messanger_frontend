@@ -44,7 +44,8 @@ Uri serverAddress(String value) {
 class ClientError implements Exception {
   final String message;
   final int? status;
-  const ClientError(this.message, [this.status]);
+  final String? code;
+  const ClientError(this.message, [this.status, this.code]);
   @override
   String toString() => message;
 }
@@ -72,7 +73,9 @@ const codes = {
   'NICKNAME_TAKEN': 'Этот ник уже занят.',
   'LAST_ADMIN': 'Это последний активный администратор.',
   'NOT_FOUND': 'Файл или чат недоступен.',
-  'ALREADY_EXISTS': 'Такой отдел уже существует.',
+  'ALREADY_EXISTS': 'Этот адрес уже занят.',
+  'STALE_MEMBERSHIP':
+      'Состав отделов изменился. Проверьте обновлённый список перед повтором.',
   'STORAGE_FULL': 'На сервере закончилась квота файлов.',
   'MESSAGE_PENDING': 'Дождитесь подтверждения отправки.',
   'BROKER_RECIPIENT_OFFLINE':
@@ -89,6 +92,7 @@ class ChatApi {
   final Uri server;
   final HttpClient _http;
   String? token;
+  void Function()? onUnauthorized;
   ChatApi(this.server, {String? caPem, this.token})
     : _http = HttpClient(context: _context(caPem)) {
     _http.connectionTimeout = const Duration(seconds: 8);
@@ -139,6 +143,7 @@ class ChatApi {
     }
     final res = await req.close().timeout(const Duration(seconds: 35));
     if (res.statusCode < 200 || res.statusCode >= 300) {
+      if (res.statusCode == 401) onUnauthorized?.call();
       final raw = await utf8.decoder
           .bind(res)
           .join()
@@ -153,6 +158,7 @@ class ChatApi {
                 ? 'Слишком много запросов. Подождите минуту.'
                 : 'Запрос отклонён сервером (${res.statusCode}).'),
         res.statusCode,
+        code,
       );
     }
     return res;

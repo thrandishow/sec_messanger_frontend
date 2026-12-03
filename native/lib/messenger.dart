@@ -3,10 +3,13 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import 'api.dart';
+import 'activity_sheet.dart';
+import 'workspace.dart';
 import 'chat.dart';
 import 'design.dart';
 import 'files.dart';
 import 'organization.dart';
+import 'room_picker.dart';
 
 class Messenger extends StatefulWidget {
   final Chat chat;
@@ -16,21 +19,31 @@ class Messenger extends StatefulWidget {
   State<Messenger> createState() => _MessengerState();
 }
 
-class _MessengerState extends State<Messenger> {
+class _MessengerState extends State<Messenger> with WidgetsBindingObserver {
   String query = '';
   bool groupsOnly = false;
   Chat get chat => widget.chat;
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final life = WidgetsBinding.instance.lifecycleState;
+    if (life != null && life != AppLifecycleState.resumed) {
+      chat.setForeground(false);
+    }
     chat.addListener(update);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     chat.removeListener(update);
     super.dispose();
   }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) =>
+      chat.setForeground(state == AppLifecycleState.resumed);
 
   void update() {
     if (!mounted) return;
@@ -55,69 +68,20 @@ class _MessengerState extends State<Messenger> {
       return;
     }
     if (!mounted) return;
-    String search = '';
     final selected = await showDialog<String>(
       context: context,
-      builder: (c) => StatefulBuilder(
-        builder: (c, set) {
-          final entries =
-              {
-                ...chat.catalog,
-                for (final user in chat.people) user: user,
-              }.entries.where(
-                (e) => ('${e.key} ${e.value}').toLowerCase().contains(
-                  search.toLowerCase(),
-                ),
-              );
-          return AlertDialog(
-            title: const Text('Новый диалог'),
-            content: SizedBox(
-              width: 360,
-              height: 370,
-              child: Column(
-                children: [
-                  TextField(
-                    autofocus: true,
-                    onChanged: (v) => set(() => search = v),
-                    decoration: const InputDecoration(
-                      hintText: 'Имя или название',
-                      prefixIcon: Icon(Icons.search),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Expanded(
-                    child: entries.isEmpty
-                        ? const Center(child: Text('Никого не найдено'))
-                        : ListView(
-                            children: entries
-                                .map(
-                                  (e) => ListTile(
-                                    leading: Avatar(
-                                      e.value,
-                                      group: e.key.startsWith('#'),
-                                      size: 36,
-                                    ),
-                                    title: Text(e.value),
-                                    onTap: () => Navigator.pop(c, e.key),
-                                  ),
-                                )
-                                .toList(),
-                          ),
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(c),
-                child: const Text('Закрыть'),
-              ),
-            ],
-          );
-        },
-      ),
+      builder: (_) => RoomPicker(chat: chat),
     );
-    if (selected != null && mounted) chat.open(selected);
+    if (!mounted || selected == null) return;
+    if (selected.isEmpty) {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => RoomEditor(chat: chat),
+      );
+    } else {
+      chat.open(selected);
+    }
   }
 
   void menu(String action) {
@@ -161,6 +125,25 @@ class _MessengerState extends State<Messenger> {
             if (b.target == '#general') return 1;
             return a.title.compareTo(b.title);
           });
+    final entries = <Object>[];
+    if (groupsOnly) {
+      final groups = <String?, List<Thread>>{};
+      for (final t in results) {
+        (groups[chat.rooms[t.target]?.department] ??= []).add(t);
+      }
+      for (final scope in <String?, String>{
+        null: 'Общее пространство',
+        ...chat.departments,
+      }.entries) {
+        final rooms = groups[scope.key];
+        if (rooms != null) {
+          entries.add(scope.value);
+          entries.addAll(rooms);
+        }
+      }
+    } else {
+      entries.addAll(results);
+    }
     return ColoredBox(
       color: Colors.white,
       child: Column(
@@ -258,7 +241,7 @@ class _MessengerState extends State<Messenger> {
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 6, 12, 9),
-            child: Row(
+            child: Wrap(
               children: [
                 for (final item in [(false, 'Все чаты'), (true, 'Группы')])
                   Padding(
@@ -284,7 +267,7 @@ class _MessengerState extends State<Messenger> {
           ),
           const Divider(height: 1, color: Color(0xffe1e8eb)),
           Expanded(
-            child: results.isEmpty
+            child: entries.isEmpty
                 ? Center(
                     child: Text(
                       query.isEmpty ? 'Пока нет чатов' : 'Ничего не найдено',
@@ -292,9 +275,19 @@ class _MessengerState extends State<Messenger> {
                     ),
                   )
                 : ListView.builder(
-                    itemCount: results.length,
+                    itemCount: entries.length,
                     itemBuilder: (c, i) {
-                      final t = results[i], m = t.latest;
+                      final entry = entries[i];
+                      if (entry is String) {
+                        return Padding(
+                          padding: const EdgeInsets.fromLTRB(18, 14, 12, 4),
+                          child: Text(
+                            entry,
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                        );
+                      }
+                      final t = entry as Thread, m = t.latest;
                       final preview = t.draft.isNotEmpty
                           ? 'Черновик: ${t.draft}'
                           : m != null
@@ -319,7 +312,13 @@ class _MessengerState extends State<Messenger> {
                             ),
                             child: Row(
                               children: [
-                                Avatar(t.title, group: t.group, size: 48),
+                                Avatar(
+                                  t.title,
+                                  group: t.group,
+                                  channel:
+                                      chat.rooms[t.target]?.kind == 'channel',
+                                  size: 48,
+                                ),
                                 const SizedBox(width: 12),
                                 Expanded(
                                   child: Column(
@@ -450,12 +449,82 @@ class Conversation extends StatefulWidget {
 class _ConversationState extends State<Conversation> {
   late final TextEditingController editor;
   final scroll = ScrollController();
+  final viewport = GlobalKey();
+  final bubbles = <int, GlobalKey>{};
+  bool frameQueued = false;
+  int measuredView = -1;
+  Timer? settle;
+  Set<int> lastMeasured = {};
+  void measure() {
+    if (frameQueued) return;
+    frameQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      frameQueued = false;
+      if (!mounted) return;
+      final bounds = viewport.currentContext?.findRenderObject() as RenderBox?;
+      final visible = <int>{};
+      bubbles.removeWhere((_, key) => key.currentContext == null);
+      if (bounds != null &&
+          bounds.hasSize &&
+          chat.foreground &&
+          chat.connected &&
+          ModalRoute.of(context)?.isCurrent == true) {
+        final area = bounds.localToGlobal(Offset.zero) & bounds.size;
+        for (final e in bubbles.entries) {
+          final box = e.value.currentContext?.findRenderObject() as RenderBox?;
+          if (box == null || !box.attached || !box.hasSize) continue;
+          final rect = box.localToGlobal(Offset.zero) & box.size;
+          final overlap = area.intersect(rect);
+          if (overlap.width > 0 &&
+              overlap.height >= rect.height.clamp(1.0, area.height) * .5) {
+            visible.add(e.key);
+          }
+        }
+      }
+      if (measuredView == chat.viewRevision &&
+          visible.length == lastMeasured.length &&
+          lastMeasured.containsAll(visible)) {
+        return;
+      }
+      measuredView = chat.viewRevision;
+      lastMeasured = visible;
+      settle?.cancel();
+      // Cancel pending HTTP receipts immediately when a modal or a scroll hides rows.
+      unawaited(chat.showViewport(t, {}));
+      if (visible.isNotEmpty) {
+        settle = Timer(const Duration(milliseconds: 120), () {
+          if (mounted &&
+              chat.foreground &&
+              ModalRoute.of(context)?.isCurrent == true) {
+            unawaited(chat.showViewport(t, visible));
+          }
+        });
+      }
+    });
+  }
+
+  void actions(int id) {
+    final model = chat, selected = t;
+    unawaited(
+      showModalBottomSheet<void>(
+        context: context,
+        showDragHandle: true,
+        isScrollControlled: true,
+        builder: (_) => FractionallySizedBox(
+          heightFactor: .8,
+          child: ActivitySheet(chat: model, thread: selected, id: id),
+        ),
+      ),
+    );
+  }
+
   Thread get t => widget.thread;
   Chat get chat => widget.chat;
   @override
   void initState() {
     super.initState();
     editor = TextEditingController(text: t.draft);
+    scroll.addListener(measure);
   }
 
   @override
@@ -471,6 +540,8 @@ class _ConversationState extends State<Conversation> {
 
   @override
   void dispose() {
+    settle?.cancel();
+    scroll.removeListener(measure);
     editor.dispose();
     scroll.dispose();
     super.dispose();
@@ -539,8 +610,12 @@ class _ConversationState extends State<Conversation> {
 
   @override
   Widget build(BuildContext context) {
+    ModalRoute.isCurrentOf(
+      context,
+    ); // Register for routes covering or revealing this viewport.
+    measure();
     final messages = t.messages;
-    final readOnly = t.target == '#announcements' && !chat.moderator;
+    final readOnly = !chat.canWrite(t);
     final online = chat.connected;
     return Column(
       children: [
@@ -556,7 +631,12 @@ class _ConversationState extends State<Conversation> {
                     onPressed: chat.back,
                     icon: const Icon(Icons.arrow_back),
                   ),
-                Avatar(t.title, group: t.group, size: 40),
+                Avatar(
+                  t.title,
+                  group: t.group,
+                  channel: chat.rooms[t.target]?.kind == 'channel',
+                  size: 40,
+                ),
                 const SizedBox(width: 12),
                 Expanded(
                   child: InkWell(
@@ -597,6 +677,7 @@ class _ConversationState extends State<Conversation> {
         ),
         Expanded(
           child: ChatPaper(
+            key: viewport,
             child: messages.isEmpty
                 ? Center(
                     child: t.loading
@@ -651,6 +732,12 @@ class _ConversationState extends State<Conversation> {
                               ),
                             ),
                           MessageBubble(
+                            key: bubbles.putIfAbsent(
+                              m['id'] as int,
+                              GlobalKey.new,
+                            ),
+                            activity: t.activity[m['id']],
+                            actions: () => actions(m['id']),
                             message: m,
                             own: m['from'] == chat.nickname,
                             group: t.group,
@@ -676,7 +763,7 @@ class _ConversationState extends State<Conversation> {
                 ? const Padding(
                     padding: EdgeInsets.all(10),
                     child: Text(
-                      'Публикуют модераторы и администраторы',
+                      'Только для чтения',
                       style: TextStyle(color: muted),
                     ),
                   )
@@ -730,6 +817,8 @@ class _ConversationState extends State<Conversation> {
 class MessageBubble extends StatelessWidget {
   final Json message;
   final bool own, group;
+  final MessageActivity? activity;
+  final VoidCallback actions;
   final void Function(Json) download;
   const MessageBubble({
     super.key,
@@ -737,6 +826,8 @@ class MessageBubble extends StatelessWidget {
     required this.own,
     required this.group,
     required this.download,
+    required this.actions,
+    this.activity,
   });
   @override
   Widget build(BuildContext context) {
@@ -789,9 +880,34 @@ class MessageBubble extends StatelessWidget {
                 message['text'],
                 style: const TextStyle(fontSize: 15, height: 1.35),
               ),
-            Row(
-              mainAxisSize: MainAxisSize.min,
+            if (activity?.reactions.isNotEmpty ?? false)
+              Wrap(
+                spacing: 6,
+                children: [
+                  for (final r in activity!.reactions)
+                    Text(
+                      '${r.emoji} ${r.count}',
+                      style: TextStyle(
+                        fontWeight: r.mine ? FontWeight.bold : null,
+                      ),
+                    ),
+                ],
+              ),
+            Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 4,
               children: [
+                IconButton(
+                  tooltip: 'Действия с сообщением',
+                  icon: const Icon(Icons.add_reaction_outlined, size: 17),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: actions,
+                ),
+                if (activity != null && activity!.readCount > 0)
+                  Text(
+                    'Прочитали: ${activity!.readCount}',
+                    style: const TextStyle(fontSize: 11, color: muted),
+                  ),
                 Text(
                   clockLabel(message['time']),
                   style: const TextStyle(fontSize: 10, color: muted),

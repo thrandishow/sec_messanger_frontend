@@ -2,9 +2,10 @@
 
 import { useState } from 'react';
 import { ChevronRight, Menu, Search, SquarePen, X } from 'lucide-react';
-import type { Channel, User } from '@/lib/protocol';
+import type { Channel, Department, User } from '@/lib/protocol';
 import type { ChatState, Conversation } from '@/lib/chat-state';
 import { Avatar } from './brand';
+import { groupThreads } from '@/lib/room-directory';
 
 export function chatName(target: string, channels: Channel[]) {
   return channels.find(c => c.channel === target)?.name ?? target.replace(/^#/, '');
@@ -35,8 +36,8 @@ function summary(chat: Conversation, draft: string, own: string) {
 
 const filters = { all: 'Все чаты', groups: 'Группы', direct: 'Личные' } as const;
 
-export function ChatList({ state, user, channels, status, onOpen, onCompose, onProfile, onReconnect }: {
-  state: ChatState; user: User; channels: Channel[]; status: string;
+export function ChatList({ state, user, channels, departments, status, onOpen, onCompose, onProfile, onReconnect }: {
+  state: ChatState; user: User; channels: Channel[]; departments: Department[]; status: string;
   onOpen: (target: string) => void; onCompose: () => void; onProfile: () => void; onReconnect: () => void;
 }) {
   const [query, setQuery] = useState('');
@@ -64,20 +65,23 @@ export function ChatList({ state, user, channels, status, onOpen, onCompose, onP
       </div>
     </div>
     <nav className="threads" aria-label="Диалоги">
-      {items.map(chat => {
+      {groupThreads(items, channels, departments).map(group => <section key={group.key} aria-label={group.label}>
+        <h2 className="space-group-heading">{group.label}</h2>
+        {group.threads.map(chat => {
         const name = chatName(chat.target, channels);
         const last = chat.messages.at(-1);
         const day = last && chatDay(last.time);
         return <button key={chat.target} className="thread" aria-current={chat.target === state.active ? 'page' : undefined} onClick={() => onOpen(chat.target)}>
           <Avatar name={chat.target} title={name} />
           <span className="thread-lines">
-            <span className="thread-top"><strong>{name}</strong>{last && <time dateTime={last.time}>{day === 'Сегодня' ? chatTime(last.time) : day}</time>}</span>
+            <span className="thread-top"><strong>{channels.find(c => c.channel === chat.target)?.kind === 'channel' && <span className="room-kind">Канал · </span>}{name}</strong>{last && <time dateTime={last.time}>{day === 'Сегодня' ? chatTime(last.time) : day}</time>}</span>
             <span className="thread-bottom"><span className="preview">{summary(chat, state.drafts[chat.target] ?? '', user.nickname)}</span>
               {chat.unread > 0 && <span className="unread" aria-label={`Непрочитанных: ${chat.unread}`}>{chat.unread > 99 ? '99+' : chat.unread}</span>}
             </span>
           </span>
         </button>;
-      })}
+        })}
+      </section>)}
       {!items.length && <div className="list-empty"><p>{needle ? 'Чаты не найдены' : 'Пока нет диалогов'}</p>
         <button onClick={needle ? () => setQuery('') : onCompose}>{needle ? 'Очистить поиск' : 'Начать разговор'}</button></div>}
     </nav>

@@ -5,6 +5,8 @@ import { ArrowLeft, EllipsisVertical, FolderOpen, Info, LockKeyhole, LogOut, Mes
 import { api, ApiError, requestError } from '@/lib/api';
 import { byteLength, validMessage, validNickname, type Channel, type User } from '@/lib/protocol';
 import { useChat } from '@/lib/use-chat';
+import { mayPublish } from '@/lib/room-directory';
+import { CreateRoom } from './create-room';
 import { Avatar, BrandMark } from './brand';
 import { ChatList, chatName } from './chat-list';
 import { MessageFeed } from './message-feed';
@@ -36,10 +38,10 @@ export function Messenger() {
   return <Chat key={user.id} user={user} onExpired={expired} onLogout={() => { setUser(null); setNotice(null); }} />;
 }
 
-type Dialog = 'new' | 'profile' | 'participants' | 'options' | 'about' | 'leave' | 'resources' | 'admin';
+type Dialog = 'room' | 'new' | 'profile' | 'participants' | 'options' | 'about' | 'leave' | 'resources' | 'admin';
 
 function Chat({ user, onExpired, onLogout }: { user: User; onExpired: () => void; onLogout: () => void }) {
-  const { state, dispatch, open, leave, sendMessage, sendFile, uploading, channels, directoryUsers,
+  const { state, resourceRevision, dispatch, open, leave, sendMessage, sendFile, uploading, channels, departments, refreshDirectory, directoryUsers,
     loadOlder, historyBusy, hasOlder, reconnect } = useChat(user, onExpired);
   const [modal, setModal] = useState<Dialog | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
@@ -49,7 +51,7 @@ function Chat({ user, onExpired, onLogout }: { user: User; onExpired: () => void
   const connected = state.status === 'connected';
   const draft = state.drafts[state.active] ?? '';
   const bytes = byteLength(draft);
-  const writable = state.active !== '#announcements' || user.role !== 'member';
+  const writable = mayPublish(state.active, channels);
   const ready = Boolean(active && connected && (!isRoom || active.joined) && writable);
   const pendingHere = state.pending?.target === state.active;
   const canSend = ready && !uploading && !state.pending && validMessage(draft);
@@ -67,7 +69,7 @@ function Chat({ user, onExpired, onLogout }: { user: User; onExpired: () => void
   }
   const close = () => setModal(null);
   return <main className={`app-shell ${active ? 'has-chat' : ''}`}>
-    <ChatList state={state} user={user} channels={channels} status={status}
+    <ChatList state={state} user={user} channels={channels} departments={departments} status={status}
       onOpen={select} onCompose={() => setModal('new')} onProfile={() => setModal('profile')} onReconnect={reconnect} />
     <section className="chat-pane wallpaper" aria-label="Переписка">
       {active && <header className="chat-header">
@@ -85,7 +87,8 @@ function Chat({ user, onExpired, onLogout }: { user: User; onExpired: () => void
       {active ? <>
         <MessageFeed key={active.target} chat={active} ownName={user.nickname} busy={historyBusy} hasOlder={hasOlder} loadOlder={loadOlder} onDirect={select} />
         <div className="composer-wrap">
-          {!writable ? <div className="readonly"><LockKeyhole size={16} /> Объявления публикуют модераторы и администраторы</div> :
+          {isRoom && !channels.some(c => c.channel === state.active) ? <div className="readonly" role="status">Загружаем права доступа…</div> :
+            !writable ? <div className="readonly"><LockKeyhole size={16} /> Только чтение. Вы можете ставить реакции и смотреть отметки о прочтении.</div> :
             isRoom && connected && !active.joined ? <button className="primary-button join" onClick={() => open(active.target)}>Войти в группу</button> :
             <form className="composer" onSubmit={e => { e.preventDefault(); if (canSend) sendMessage(); }}>
               <div className={`input-wrap ${bytes > 350 ? 'invalid' : ''}`}>
@@ -104,7 +107,12 @@ function Chat({ user, onExpired, onLogout }: { user: User; onExpired: () => void
       </> : <div className="empty-pane"><span className="service-label"><MessageCircle size={18} /> Выберите чат для переписки</span></div>}
     </section>
     {state.error && <div className="chat-error" role="alert"><Info size={18} /><span>{state.error}</span><button className="icon-button" aria-label="Скрыть уведомление" onClick={() => dispatch({ type: 'error', message: null })}><X size={16} /></button></div>}
-    {modal === 'new' && <NewChat channels={channels} users={directoryUsers} onOpen={select} onClose={close} />}
+    {modal === 'new' && <NewChat channels={channels} users={directoryUsers} onOpen={select} onClose={close}
+      onCreate={user.role === 'member' ? undefined : () => setModal('room')} />}
+    {modal === 'room' && <CreateRoom departments={departments} onClose={close} onCreated={async target => {
+      await refreshDirectory(target);
+      if (!select(target)) throw new Error('Созданная комната недоступна.');
+    }} />}
     {modal === 'profile' && <Modal title="Профиль" onClose={close}>
       <div className="profile-summary"><Avatar name={user.nickname} /><div><strong>{user.nickname}</strong><small>{status}</small></div></div>
       <button className="menu-row" onClick={() => setModal('resources')}><FolderOpen /> Полезные ресурсы</button>
@@ -124,8 +132,8 @@ function Chat({ user, onExpired, onLogout }: { user: User; onExpired: () => void
       <button className="menu-row" onClick={() => setModal('about')}><ShieldCheck /> О приватности</button>
       <button className="menu-row danger" onClick={() => setModal('leave')}><LogOut /> {isRoom ? 'Покинуть группу' : 'Закрыть диалог'}</button>
     </Modal>}
-    {modal === 'resources' && <Resources user={user} onClose={close} />}
-    {modal === 'admin' && user.role === 'admin' && <Administration onChanged={reconnect} onClose={close} />}
+    {modal === 'resources' && <Resources revision={resourceRevision} user={user} onClose={close} />}
+    {modal === 'admin' && user.role === 'admin' && <Administration onChanged={() => { void refreshDirectory().catch(e => dispatch({type:'error',message:requestError(e)})); }} onClose={close} />}
     {modal === 'about' && <Modal title="Приватность" onClose={close}><div className="privacy-copy">
       <h3>Локальное соединение</h3><p>HTTPS и WSS защищают трафик между браузером и сервером вашей сети. Сервер обрабатывает текст сообщений.</p>
       <h3>История и документы</h3><p>Переписка и вложения хранятся на локальном сервере. Историю отдела видят его текущие сотрудники и администраторы. Для отправки личного сообщения собеседник должен быть в сети.</p>
@@ -139,7 +147,7 @@ function Chat({ user, onExpired, onLogout }: { user: User; onExpired: () => void
   </main>;
 }
 
-function NewChat({ channels, users, onOpen, onClose }: { channels: Channel[]; users: string[]; onOpen: (target: string) => boolean; onClose: () => void }) {
+function NewChat({ channels, users, onOpen, onClose, onCreate }: { onCreate?: () => void; channels: Channel[]; users: string[]; onOpen: (target: string) => boolean; onClose: () => void }) {
   const [query, setQuery] = useState('');
   const [error, setError] = useState('');
   const term = query.trim().toLowerCase();
@@ -149,6 +157,7 @@ function NewChat({ channels, users, onOpen, onClose }: { channels: Channel[]; us
     if (!onOpen(target)) setError('Не удалось открыть чат. Проверьте ник и количество открытых диалогов.');
   }
   return <Modal title="Новый чат" onClose={onClose}>
+    {onCreate && <button className="menu-row" onClick={onCreate}><MessageCircle />Создать чат или канал</button>}
     <label className="search-box"><Search size={18} /><input autoFocus placeholder="Группа или ник" aria-label="Группа или ник" value={query} onChange={e => { setQuery(e.target.value); setError(''); }} /></label>
     {error && <p className="form-error" role="alert">{error}</p>}
     {groups.length > 0 && <h3 className="group-label">Группы</h3>}

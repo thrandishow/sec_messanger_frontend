@@ -1,0 +1,26 @@
+.engagement-bar { clear: both; display: flex; flex-wrap: wrap; align-items: center; gap: 3px; padding-top: 3px; }
+.engagement-tool, .reaction-badge { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 26px; min-height: 25px; padding: 2px 6px; border: 1px solid transparent; border-radius: 12px; font-size: .78rem; line-height: 1; }
+.engagement-tool { color: #536975; background: transparent; }
+.outgoing .engagement-tool { color: #376344; }
+.engagement-tool:hover, .engagement-tool:focus-visible { background: #355a7120; }
+.receipt-pill { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+.reaction-badge { background: #e8eff3; border-color: #bccdd6; color: #283f50; }
+.reaction-badge[aria-pressed="true"], .reaction-choice[aria-pressed="true"] { background: #d7edff; border-color: #1971a2; color: #114469; box-shadow: inset 0 0 0 1px #1971a2; }
+.reaction-badge:focus-visible, .reaction-choice:focus-visible, .engagement-tool:focus-visible { outline: 2px solid #166696; outline-offset: 2px; }
+.reaction-picker { padding: 0; border: 0; margin: 0 0 16px; }
+.reaction-picker legend { padding: 0; margin-bottom: 7px; font-size: .9rem; font-weight: 600; }
+.reaction-picker > div { display: flex; flex-wrap: wrap; gap: 5px; }
+.reaction-choice { min-width: 40px; min-height: 40px; border-radius: 10px; background: #f0f4f6; border: 1px solid transparent; font-size: 1.22rem; }
+.reaction-choice:hover { border-color: #7f9eae; }
+.engagement-section { padding-top: 13px; margin-top: 14px; border-top: 1px solid var(--line); }
+.engagement-section > p, .engagement-section time { color: var(--muted); font-size: .86rem; }
+.engagement-section > p { margin: 7px 0 0; }
+.engagement-section ul { padding: 0; margin: 5px 0; list-style: none; }
+.engagement-actors li { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 4px 0; overflow-wrap: anywhere; }
+.engagement-group { display: flex; gap: 12px; align-items: baseline; margin-top: 7px; }
+.engagement-group h4 { flex: none; margin: 0; font-size: .9rem; }
+.engagement-group ul { display: flex; flex-wrap: wrap; gap: 3px 8px; overflow-wrap: anywhere; }
+.engagement-warning { font-size: .87rem; }
+.engagement-warning button { color: var(--blue); text-decoration: underline; }
+.engagement-row-error { display: block; color: #8c2824; font-size: .8rem; }
+@media (pointer: coarse) { .engagement-tool, .reaction-badge { min-height: 32px; min-width: 32px; } .reaction-choice { min-width: 44px; min-height: 44px; } }

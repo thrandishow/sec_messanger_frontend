@@ -5,12 +5,20 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import 'api.dart';
+import 'workspace.dart';
+
+part 'chat_activity.dart';
 
 class Thread {
   final String target;
   String title;
   final Map<int, Json> _messages = {};
   final Set<String> members = {};
+  final Map<int, MessageActivity> activity = {};
+  final Map<int, int> _activityRequest = {}, activityRevision = {};
+  final Set<int> _confirmedReads = {}, _reading = {}, _reacting = {};
+  final Set<int> _detailIds = {};
+  int _historyRequest = 0;
   String draft = '';
   int unread = 0;
   bool joined = false;
@@ -42,29 +50,58 @@ class Chat extends ChangeNotifier {
   String? notice;
   bool connected = false;
   bool _closed = false;
+  bool _revoked = false, foreground = true;
+  int _view = 0, _activitySequence = 0;
+  Set<int> _visible = {};
   bool uploading = false;
   int _generation = 0, _attempts = 0;
+  int _directoryRequest = 0, catalogRevision = 0;
+  late Future<void> _latestDirectory;
+  Map<String, Room> rooms = {};
+  Map<String, String> departments = {};
   WebSocket? _socket;
   Timer? _retry, _deadline;
   (String, String, String?)? _pending;
   final Set<String> _joining = {};
   final Set<String> _mutedGroups = {};
-  Chat(this.api, this.user, this.expired);
+  Chat(this.api, this.user, this.expired) {
+    api.onUnauthorized = _expire;
+  }
   String get nickname => user['nickname'] as String;
   bool get busy => _pending != null || uploading;
-  bool get admin => user['role'] == 'admin';
-  bool get moderator => user['role'] != 'member';
+  bool get sessionActive => !_closed && !_revoked;
+  bool get admin => sessionActive && user['role'] == 'admin';
+  bool get moderator => sessionActive && (admin || user['role'] == 'moderator');
+  bool canWrite(Thread t) =>
+      !_closed &&
+      identical(threads[t.target], t) &&
+      (!t.group || rooms[t.target]?.canWrite == true);
   bool canSend(Thread t) =>
-      connected &&
-      !busy &&
-      (!t.group || t.joined) &&
-      (t.target != '#announcements' || moderator);
-  bool _valid(int gen) => !_closed && _generation == gen;
+      connected && !busy && (!t.group || t.joined) && canWrite(t);
+  bool _valid(int gen) => !_closed && !_revoked && _generation == gen;
+  void _expire() {
+    if (_closed || _revoked) return;
+    _revoked = true;
+    _retry?.cancel();
+    _reset();
+    active = null;
+    threads.clear();
+    rooms.clear();
+    departments.clear();
+    people.clear();
+    changed();
+    expired();
+  }
+
   void changed() {
     if (!_closed) notifyListeners();
   }
 
   void complain(Object e) {
+    if (e is ClientError && e.status == 401) {
+      _expire();
+      return;
+    }
     notice = errorMessage(e);
     changed();
   }
@@ -74,7 +111,7 @@ class Chat extends ChangeNotifier {
   }
 
   Future<void> start() async {
-    if (_closed) return;
+    if (_closed || _revoked) return;
     final gen = ++_generation;
     _retry?.cancel();
     _reset();
@@ -109,6 +146,7 @@ class Chat extends ChangeNotifier {
   }
 
   void _reset() {
+    _changeView();
     connected = false;
     _deadline?.cancel();
     _pending = null;
@@ -134,7 +172,7 @@ class Chat extends ChangeNotifier {
       }
     } on ClientError catch (e) {
       if (e.status == 401 && _valid(gen)) {
-        expired();
+        _expire();
         return;
       }
     } catch (_) {}
@@ -143,41 +181,84 @@ class Chat extends ChangeNotifier {
     _retry = Timer(Duration(seconds: 1 << (_attempts - 1)), start);
   }
 
-  Future<void> refreshDirectory() async {
-    final gen = _generation;
-    final d = await api.get('/api/directory');
+  Future<void> refreshDirectory() =>
+      _latestDirectory = _applyDirectory(++_directoryRequest, _generation);
+  Future<void> _applyDirectory(int request, int gen) async {
+    final d = Directory.fromJson(await api.get('/api/directory'));
     if (!_valid(gen)) return;
-    final channels = (d['channels'] as List).cast<Json>();
-    final allowed = {for (final row in channels) row['channel'] as String};
-    threads.removeWhere(
-      (key, _) => key.startsWith('#') && !allowed.contains(key),
-    );
-    if (active != null && !threads.containsKey(active)) active = null;
-    for (final c in channels) {
-      final key = c['channel'] as String;
-      if (!_mutedGroups.contains(key)) {
-        (threads[key] ??= Thread(key, c['name'])).title = c['name'];
+    if (request != _directoryRequest) return _latestDirectory;
+    rooms = d.rooms;
+    departments = d.departments;
+    for (final t
+        in threads.values
+            .where((t) => t.group && !rooms.containsKey(t.target))
+            .toList()) {
+      if (connected && (t.joined || _joining.contains(t.target))) {
+        _command({'type': 'part', 'channel': t.target});
+      }
+      _joining.remove(t.target);
+      _mutedGroups.remove(t.target);
+      threads.remove(t.target);
+    }
+    if (active != null && !threads.containsKey(active)) {
+      active = null;
+      _changeView();
+    }
+    for (final room in rooms.values) {
+      if (!_mutedGroups.contains(room.channel)) {
+        (threads[room.channel] ??= Thread(room.channel, room.name)).title =
+            room.name;
       }
     }
-    for (final key in (d['conversations'] as List).cast<String>()) {
+    for (final key in d.conversations) {
       threads.putIfAbsent(key, () => Thread(key, key));
     }
-    people =
-        (d['users'] as List)
-            .map((u) => u['nickname'] as String)
-            .where((n) => n != nickname)
-            .toList()
-          ..sort();
-    catalog = {for (final c in channels) c['channel']: c['name']};
+    people = d.people.where((n) => n != nickname).toList()..sort();
+    catalogRevision++;
     changed();
   }
 
-  Map<String, String> catalog = {};
+  Future<String> createRoom(
+    String channel,
+    String name,
+    String kind,
+    String? department,
+  ) async {
+    if (!moderator ||
+        department != null && !departments.containsKey(department)) {
+      throw const ClientError('Недостаточно прав для этого отдела.');
+    }
+    if (!roomAddress.hasMatch(channel) ||
+        name.trim().isEmpty ||
+        name.trim().length > 80 ||
+        !{'channel', 'chat'}.contains(kind)) {
+      throw const ClientError('Проверьте название и адрес комнаты.');
+    }
+    await api.post('/api/rooms', {
+      'channel': channel,
+      'name': name.trim(),
+      'kind': kind,
+      'department': department,
+    });
+    return channel;
+  }
+
+  Future<bool> discoverCreatedRoom(String channel) async {
+    final gen = _generation;
+    await refreshDirectory();
+    return _valid(gen) && rooms.containsKey(channel);
+  }
+
   Future<void> _ready(int gen) async {
     try {
       await refreshDirectory();
       if (!_valid(gen)) return;
-      if (active != null) unawaited(history(threads[active]!));
+      final activeRoom = threads[active];
+      if (activeRoom != null && foreground) {
+        if (activeRoom.group) _join(activeRoom);
+        await _refreshStream(activeRoom);
+      }
+      if (!_valid(gen)) return;
       final groups = threads.values.where((t) => t.group).toList();
       for (final t in groups.take(20)) {
         if (!_valid(gen) || !connected) break;
@@ -190,7 +271,13 @@ class Chat extends ChangeNotifier {
   }
 
   void _join(Thread t) {
-    if (!connected || t.joined || _joining.contains(t.target)) return;
+    if (!connected ||
+        !rooms.containsKey(t.target) ||
+        !identical(t, threads[t.target]) ||
+        t.joined ||
+        _joining.contains(t.target)) {
+      return;
+    }
     if (_joining.length + threads.values.where((v) => v.joined).length >= 20) {
       return;
     }
@@ -204,13 +291,22 @@ class Chat extends ChangeNotifier {
     switch (e['type']) {
       case 'ready':
         if (e['nickname'] != nickname) {
-          expired();
+          _expire();
           return;
         }
         connected = true;
         status = 'В сети';
         _attempts = 0;
         unawaited(_ready(gen));
+      case 'directory_changed':
+        unawaited(resynchronize(historyToo: false));
+      case 'resync':
+        unawaited(resynchronize());
+      case 'activity_changed':
+        final room = threads[active];
+        if (room != null && foreground) {
+          unawaited(refreshActivity(room, (e['ids'] as List).whereType<int>()));
+        }
       case 'join':
         if (e['nickname'] == nickname) {
           _joining.remove(channel);
@@ -231,9 +327,13 @@ class Chat extends ChangeNotifier {
       case 'message':
         final dest = e['target'] as String, from = e['from'] as String;
         final peer = dest.startsWith('#') || from == nickname ? dest : from;
+        if (peer.startsWith('#') &&
+            (!rooms.containsKey(peer) || _mutedGroups.contains(peer))) {
+          return;
+        }
         final room = threads.putIfAbsent(
           peer,
-          () => Thread(peer, catalog[peer] ?? peer),
+          () => Thread(peer, rooms[peer]?.name ?? peer),
         );
         if (room.merge(e) && peer != active && from != nickname) room.unread++;
         if (from == nickname &&
@@ -256,11 +356,19 @@ class Chat extends ChangeNotifier {
   }
 
   void open(String target) {
+    if (_closed ||
+        (target.startsWith('#')
+            ? !rooms.containsKey(target)
+            : !people.contains(target) && !threads.containsKey(target))) {
+      return;
+    }
     _mutedGroups.remove(target);
     final t = threads.putIfAbsent(
       target,
-      () => Thread(target, catalog[target] ?? target),
+      () => Thread(target, rooms[target]?.name ?? target),
     );
+    _changeView();
+    t.activity.clear();
     active = target;
     t.unread = 0;
     if (t.group) {
@@ -274,11 +382,13 @@ class Chat extends ChangeNotifier {
   }
 
   void back() {
+    _changeView();
     active = null;
     changed();
   }
 
   void leave(Thread t) {
+    _changeView();
     if (t.group) {
       _mutedGroups.add(t.target);
       if (t.joined || _joining.contains(t.target)) {
@@ -291,8 +401,13 @@ class Chat extends ChangeNotifier {
     changed();
   }
 
-  Future<void> history(Thread t, {bool older = false}) async {
-    if (t.loading || older && t.before == null) return;
+  Future<void> history(
+    Thread t, {
+    bool older = false,
+    bool force = false,
+  }) async {
+    if (t.loading && !force || older && t.before == null) return;
+    final request = ++t._historyRequest, gen = _generation;
     t.loading = true;
     changed();
     try {
@@ -300,16 +415,27 @@ class Chat extends ChangeNotifier {
         'target': t.target,
         if (older) 'before': '${t.before}',
       });
+      if (!_valid(gen) ||
+          !identical(threads[t.target], t) ||
+          request != t._historyRequest) {
+        return;
+      }
       for (final m in (page['messages'] as List).cast<Json>()) {
         t.merge(m);
       }
       // Follow the returned page after reconnect, even if older pages were cached.
       t.before = page['nextBefore'] as int?;
     } catch (e) {
-      complain(e);
+      if (_valid(gen) &&
+          identical(threads[t.target], t) &&
+          request == t._historyRequest) {
+        complain(e);
+      }
     } finally {
-      t.loading = false;
-      changed();
+      if (request == t._historyRequest) {
+        t.loading = false;
+        changed();
+      }
     }
   }
 
@@ -356,6 +482,7 @@ class Chat extends ChangeNotifier {
   @override
   void dispose() {
     _closed = true;
+    api.onUnauthorized = null;
     _generation++;
     _retry?.cancel();
     _deadline?.cancel();

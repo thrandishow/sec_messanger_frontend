@@ -28,8 +28,14 @@ ThemeData appTheme() => ThemeData(
 class Avatar extends StatelessWidget {
   final String name;
   final double size;
-  final bool group;
-  const Avatar(this.name, {super.key, this.size = 44, this.group = false});
+  final bool group, channel;
+  const Avatar(
+    this.name, {
+    super.key,
+    this.size = 44,
+    this.group = false,
+    this.channel = false,
+  });
   @override
   Widget build(BuildContext context) {
     const palette = [
@@ -65,9 +71,7 @@ class Avatar extends StatelessWidget {
       ),
       child: group
           ? Icon(
-              name == 'Объявления'
-                  ? Icons.campaign_outlined
-                  : Icons.forum_outlined,
+              channel ? Icons.campaign_outlined : Icons.forum_outlined,
               color: Colors.white,
               size: size * .48,
             )

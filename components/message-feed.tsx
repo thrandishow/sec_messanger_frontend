@@ -3,13 +3,30 @@
 import { Fragment, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowDown, Check, MessageCircle } from 'lucide-react';
 import type { Conversation } from '@/lib/chat-state';
+import { requestError } from '@/lib/api';
+import { validMessageId } from '@/lib/engagement-tracking';
 import { chatDay, chatTime } from './chat-list';
 import { FileLink } from './organization';
+import { EngagementBar, EngagementDialog, useMessageEngagement } from './message-engagement';
 
 export function MessageFeed({ chat, ownName, busy, hasOlder, loadOlder, onDirect }: {
   chat: Conversation; ownName: string; busy: boolean; hasOlder: boolean; loadOlder: () => Promise<void>; onDirect: (nick: string) => void;
 }) {
   const list = useRef<HTMLDivElement>(null);
+  const engagement = useMessageEngagement(list, chat.target);
+  const [detailId, setDetailId] = useState<number | null>(null);
+  const [reactionError, setReactionError] = useState<{ id: number; text: string } | null>(null);
+  const opener = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => { engagement?.watch(detailId); }, [engagement, detailId]);
+  useLayoutEffect(() => {
+    if (detailId === null && opener.current) {
+      opener.current.focus({ preventScroll: true }); opener.current = null;
+    }
+  }, [detailId]);
+  function toggle(id: number, emoji: string) {
+    setReactionError(null);
+    void engagement?.toggle(id, emoji).catch(error => setReactionError({ id, text: requestError(error) }));
+  }
   const pinned = useRef(true);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
   const beforePage = useRef<{ height: number; top: number; first: number } | null>(null);
@@ -56,17 +73,23 @@ export function MessageFeed({ chat, ownName, busy, hasOlder, loadOlder, onDirect
             const showSender = chat.target.startsWith('#') && !own && (newDay || prev.from !== m.from || Date.parse(m.time) - Date.parse(prev.time) > 180000);
             return <Fragment key={m.id}>
               {newDay && day && <span className="service-label date-chip">{day}</span>}
-              <article className={`bubble ${own ? 'outgoing' : 'incoming'} ${endGroup ? 'last-in-group' : ''}`} aria-label={own ? 'Вы' : m.from}>
+              <article className={`bubble ${own ? 'outgoing' : 'incoming'} ${endGroup ? 'last-in-group' : ''}`} aria-label={own ? 'Вы' : m.from}
+                data-engagement-id={validMessageId(m.id) ? m.id : undefined} data-receipt={own ? 'no' : 'yes'}>
                 {showSender && <button className="sender" onClick={() => onDirect(m.from)}>{m.from}</button>}
                 {m.attachment && <FileLink file={m.attachment} />}
                 {(!m.attachment || m.text !== `Документ: ${m.attachment.name.slice(0, 60)}`) && <span className="message-text">{m.text}</span>}
                 <span className="bubble-meta"><time dateTime={m.time}>{chatTime(m.time)}</time>{own && <Check size={15} aria-label="Принято сервером" />}</span>
+                {validMessageId(m.id) && <EngagementBar summary={engagement?.summary(m.id)} pending={engagement?.pending(m.id) ?? false}
+                  onToggle={emoji => toggle(m.id, emoji)} open={button => { opener.current = button; setDetailId(m.id); }} />}
+                {reactionError?.id === m.id && detailId !== m.id && <span className="engagement-row-error" role="alert">{reactionError.text}</span>}
               </article>
             </Fragment>;
           })}
         </div>
       </div>
     </div>
+    {detailId !== null && <EngagementDialog key={detailId} id={detailId} summary={engagement?.summary(detailId)} pending={engagement?.pending(detailId) ?? false}
+      onToggle={emoji => toggle(detailId, emoji)} onClose={() => setDetailId(null)} reactionError={reactionError?.id === detailId ? reactionError.text : ''} />}
     {awayFromBottom && <button className="jump-bottom" aria-label="К последнему сообщению" onClick={() => {
       if (list.current) list.current.scrollTop = list.current.scrollHeight;
     }}><ArrowDown size={20} /></button>}

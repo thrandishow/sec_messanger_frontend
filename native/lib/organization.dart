@@ -5,131 +5,9 @@ import 'package:material_ui/material_ui.dart';
 import 'api.dart';
 import 'chat.dart';
 import 'design.dart';
-import 'files.dart';
+import 'workspace.dart';
 
-class Resources extends StatefulWidget {
-  final Chat chat;
-  const Resources({super.key, required this.chat});
-  @override
-  State<Resources> createState() => _ResourcesState();
-}
-
-class _ResourcesState extends State<Resources> {
-  List<Json> files = [];
-  bool busy = false;
-  String? error;
-  Future<void> run(Future<void> Function() f) async {
-    if (busy) return;
-    setState(() {
-      busy = true;
-      error = null;
-    });
-    try {
-      await f();
-    } catch (e) {
-      error = errorMessage(e);
-    } finally {
-      if (mounted) setState(() => busy = false);
-    }
-  }
-
-  Future<void> refresh() async {
-    files = ((await widget.chat.api.get('/api/resources'))['files'] as List)
-        .cast<Json>();
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(run(refresh));
-  }
-
-  Future<void> remove(Json file) async {
-    final yes = await showDialog<bool>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: const Text('Удалить ресурс?'),
-        content: Text(file['name']),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(c, false),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(c, true),
-            child: const Text('Удалить'),
-          ),
-        ],
-      ),
-    );
-    if (yes == true && mounted) {
-      await run(() async {
-        await widget.chat.api.post("/api/resources/${file['id']}/delete", {});
-        await refresh();
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(
-      title: const Text('Полезные ресурсы'),
-      actions: [
-        IconButton(
-          tooltip: 'Обновить',
-          onPressed: busy ? null : () => run(refresh),
-          icon: const Icon(Icons.refresh),
-        ),
-        if (widget.chat.moderator)
-          IconButton(
-            tooltip: 'Добавить документ',
-            icon: const Icon(Icons.upload_file),
-            onPressed: busy
-                ? null
-                : () => run(() async {
-                    final f = await pickDocument();
-                    if (f != null) {
-                      await widget.chat.api.upload('resource', f.$1, f.$2);
-                      await refresh();
-                    }
-                  }),
-          ),
-      ],
-    ),
-    body: Column(
-      children: [
-        if (busy) const LinearProgressIndicator(),
-        if (error != null) ListTile(title: Text(error!)),
-        Expanded(
-          child: files.isEmpty
-              ? const Center(child: Text('Документов пока нет'))
-              : ListView(
-                  children: [
-                    for (final f in files)
-                      ListTile(
-                        leading: const CircleAvatar(
-                          child: Icon(Icons.description_outlined),
-                        ),
-                        title: Text(f['name']),
-                        subtitle: Text(fileSize(f['size'])),
-                        onTap: busy
-                            ? null
-                            : () => run(() => saveDocument(widget.chat.api, f)),
-                        trailing: widget.chat.moderator
-                            ? IconButton(
-                                tooltip: 'Удалить',
-                                onPressed: busy ? null : () => remove(f),
-                                icon: const Icon(Icons.delete_outline),
-                              )
-                            : null,
-                      ),
-                  ],
-                ),
-        ),
-      ],
-    ),
-  );
-}
+export 'resources.dart';
 
 const roleNames = {
   'member': 'Сотрудник',
@@ -161,6 +39,17 @@ class _OrganizationState extends State<Organization> {
       await task();
     } catch (e) {
       error = errorMessage(e);
+      if (e is ClientError && e.status == 409 && e.code == 'STALE_MEMBERSHIP') {
+        // Never replay the full replacement against a changed roster.
+        users = [];
+        departments = [];
+        try {
+          await directory();
+        } catch (reloadError) {
+          error =
+              '${errorMessage(reloadError)} Обновите список перед повтором.';
+        }
+      }
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -202,48 +91,96 @@ class _OrganizationState extends State<Organization> {
     });
   }
 
-  Future<void> createDepartment() async {
-    var name = '', channel = '';
+  Future<void> editDepartment([Json? department]) async {
+    final oldAddress = department?['channel'] as String?;
+    var name = department?['name'] as String? ?? '', channel = oldAddress ?? '';
+    final members = {
+      for (final u in users)
+        if (memberships(u).contains(oldAddress)) u['id'] as String,
+    };
+    final originalMembers = members.toList()..sort();
+    final form = GlobalKey<FormState>();
     final yes = await showDialog<bool>(
       context: context,
-      builder: (c) => AlertDialog(
-        title: const Text('Новый отдел'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              autofocus: true,
-              decoration: const InputDecoration(labelText: 'Название'),
-              onChanged: (v) => name = v,
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              decoration: const InputDecoration(
-                labelText: 'Канал',
-                hintText: '#finance',
+      builder: (c) => StatefulBuilder(
+        builder: (c, set) => AlertDialog(
+          title: Text(oldAddress == null ? 'Новый отдел' : 'Изменить отдел'),
+          content: SizedBox(
+            width: 360,
+            child: SingleChildScrollView(
+              child: Form(
+                key: form,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextFormField(
+                      initialValue: name,
+                      decoration: const InputDecoration(labelText: 'Название'),
+                      maxLength: 80,
+                      onChanged: (v) => name = v,
+                      validator: (v) => v == null || v.trim().isEmpty
+                          ? 'Введите название'
+                          : null,
+                    ),
+                    if (oldAddress == null)
+                      TextFormField(
+                        initialValue: channel,
+                        decoration: const InputDecoration(
+                          labelText: 'Адрес отдела',
+                          hintText: '#finance',
+                        ),
+                        onChanged: (v) => channel = v,
+                        validator: (v) => roomAddress.hasMatch(v ?? '')
+                            ? null
+                            : 'Проверьте адрес отдела',
+                      ),
+                    const ListTile(title: Text('Сотрудники отдела')),
+                    for (final u in users)
+                      CheckboxListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(u['nickname']),
+                        value: members.contains(u['id']),
+                        onChanged: (v) => set(() {
+                          if (v == true) {
+                            members.add(u['id']);
+                          } else {
+                            members.remove(u['id']);
+                          }
+                        }),
+                      ),
+                  ],
+                ),
               ),
-              onChanged: (v) => channel = v,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('Отмена'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (form.currentState!.validate()) Navigator.pop(c, true);
+              },
+              child: const Text('Сохранить'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(c),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(c, true),
-            child: const Text('Создать'),
-          ),
-        ],
       ),
     );
     if (yes != true || !mounted) return;
     await run(() async {
-      await api.post('/api/admin/departments', {
-        'name': name.trim(),
-        'channel': '#${channel.trim().replaceFirst(RegExp(r"^#"), "")}',
-      });
+      await api.post(
+        oldAddress == null
+            ? '/api/admin/departments'
+            : '/api/admin/departments/${Uri.encodeComponent(oldAddress)}',
+        {
+          if (oldAddress == null) 'channel': channel,
+          'name': name.trim(),
+          'members': members.toList(),
+          if (oldAddress != null) 'expectedMembers': originalMembers,
+        },
+      );
       await directory();
       await widget.chat.refreshDirectory();
     });
@@ -299,7 +236,7 @@ class _OrganizationState extends State<Organization> {
                     leading: Avatar(u['nickname']),
                     title: Text(u['nickname']),
                     subtitle: Text(
-                      "${roleNames[u['role']]} · ${u['department'] ?? 'Без отдела'}${u['active'] == 0 ? ' · Заблокирован' : ''}",
+                      "${roleNames[u['role']]} · ${memberships(u).isEmpty ? 'Без отдела' : memberships(u).join(', ')}${u['active'] == 0 ? ' · Заблокирован' : ''}",
                     ),
                     trailing: const Icon(Icons.edit_outlined),
                     onTap: busy ? null : () => edit(u),
@@ -309,13 +246,15 @@ class _OrganizationState extends State<Organization> {
                 ListTile(
                   leading: const Icon(Icons.add),
                   title: const Text('Создать отдел'),
-                  onTap: busy ? null : createDepartment,
+                  onTap: busy ? null : () => editDepartment(),
                 ),
                 for (final d in departments)
                   ListTile(
                     leading: Avatar(d['name'], group: true),
                     title: Text(d['name']),
                     subtitle: Text(d['channel']),
+                    trailing: const Icon(Icons.edit_outlined),
+                    onTap: busy ? null : () => editDepartment(d),
                   ),
               ],
               if (tab == 2) ...[
@@ -356,14 +295,17 @@ class AccountDialog extends StatefulWidget {
 
 class _AccountDialogState extends State<AccountDialog> {
   String nickname = '', password = '';
-  late String role, dept;
+  late String role;
+  late Set<String> selectedDepartments;
+  late final List<String> originalDepartments;
   late bool active;
   final form = GlobalKey<FormState>();
   @override
   void initState() {
     super.initState();
     role = widget.user?['role'] ?? 'member';
-    dept = widget.user?['department'] ?? '';
+    selectedDepartments = memberships(widget.user ?? {});
+    originalDepartments = selectedDepartments.toList()..sort();
     active = widget.user?['active'] != 0;
   }
 
@@ -422,23 +364,23 @@ class _AccountDialogState extends State<AccountDialog> {
                   onChanged: (v) => setState(() => role = v!),
                 ),
                 const SizedBox(height: 8),
-                DropdownButtonFormField<String>(
-                  initialValue: dept,
-                  isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Отдел'),
-                  items: [
-                    const DropdownMenuItem(
-                      value: '',
-                      child: Text('Без отдела'),
-                    ),
-                    for (final d in widget.departments)
-                      DropdownMenuItem(
-                        value: d['channel'] as String,
-                        child: Text(d['name']),
-                      ),
-                  ],
-                  onChanged: (v) => setState(() => dept = v!),
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('Отделы'),
                 ),
+                for (final d in widget.departments)
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(d['name']),
+                    value: selectedDepartments.contains(d['channel']),
+                    onChanged: (v) => setState(() {
+                      if (v == true) {
+                        selectedDepartments.add(d['channel']);
+                      } else {
+                        selectedDepartments.remove(d['channel']);
+                      }
+                    }),
+                  ),
                 if (editing)
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
@@ -461,7 +403,8 @@ class _AccountDialogState extends State<AccountDialog> {
             if (!form.currentState!.validate()) return;
             Navigator.pop(context, <String, dynamic>{
               'role': role,
-              'department': dept.isEmpty ? null : dept,
+              'departments': selectedDepartments.toList(),
+              if (editing) 'expectedDepartments': originalDepartments,
               if (!editing) 'nickname': nickname,
               if (!editing || password.isNotEmpty) 'password': password,
               if (editing) 'active': active,

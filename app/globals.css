@@ -22,6 +22,12 @@ h1, h2, h3, p { margin: 0; }
 input { min-width: 0; }
 svg { flex-shrink: 0; display: block; }
 a { color: var(--blue); }
+.space-group-heading { padding: .8rem 1rem .35rem; font-size: .75rem; color: var(--muted); font-weight: 650; letter-spacing: .035em; }
+.room-kind { font-size: .78rem; color: var(--blue-hover); font-weight: 600; }
+.membership-set { min-width: 0; max-height: 15rem; overflow: auto; margin: .25rem 0; padding: .65rem .8rem; border: 1px solid var(--line); border-radius: .65rem; }
+.membership-set legend { padding: 0 .25rem; font-weight: 650; }
+.membership-set p, .membership-set small { color: var(--muted); font-size: .85rem; }
+.membership-set .org-checkbox { display: flex; padding: .25rem 0; align-items: center; gap: .45rem; }
 ::selection { background: #cae8fa; color: var(--ink); }
 .icon-button, .send-button, .jump-bottom, .attach-button, .brand-mark, .avatar {
   display: inline-grid; place-items: center; flex-shrink: 0; border-radius: 50%;

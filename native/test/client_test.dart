@@ -8,10 +8,30 @@ import 'package:shifr_client/messenger.dart';
 class FixtureApi extends ChatApi {
   FixtureApi() : super(Uri.parse('https://127.0.0.1:8443'));
   @override
-  Future<Json> get(String path, [Map<String, String>? query]) async => {
-    'messages': <Json>[],
-    'nextBefore': null,
-  };
+  Future<Json> get(String path, [Map<String, String>? query]) async =>
+      path == '/api/directory'
+      ? {
+          'channels': [
+            {
+              'channel': '#general',
+              'name': 'Общий чат',
+              'kind': 'chat',
+              'department': null,
+              'canWrite': true,
+            },
+            {
+              'channel': '#announcements',
+              'name': 'Объявления',
+              'kind': 'channel',
+              'department': null,
+              'canWrite': false,
+            },
+          ],
+          'departments': [],
+          'users': [],
+          'conversations': [],
+        }
+      : {'messages': <Json>[], 'nextBefore': null};
 }
 
 void main() {
@@ -57,7 +77,8 @@ void main() {
           'role': 'member',
         }, () {});
         addTearDown(chat.dispose);
-        final t = chat.threads['#general'] = Thread('#general', 'Общий чат');
+        await chat.refreshDirectory();
+        final t = chat.threads['#general']!;
         t.merge({
           'id': 1,
           'from': 'bob',
@@ -65,7 +86,6 @@ void main() {
           'text': 'Доброе утро',
           'time': '2026-11-19T09:00:00Z',
         });
-        chat.threads['#announcements'] = Thread('#announcements', 'Объявления');
         await tester.pumpWidget(
           MaterialApp(
             theme: appTheme(),
@@ -85,10 +105,7 @@ void main() {
         await tester.tap(find.text('Объявления'));
         await tester.pumpAndSettle();
         expect(find.byTooltip('Отправить'), findsNothing);
-        expect(
-          find.text('Публикуют модераторы и администраторы'),
-          findsOneWidget,
-        );
+        expect(find.text('Только для чтения'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );

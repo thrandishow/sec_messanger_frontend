@@ -1,8 +1,9 @@
 // Browser contract for project_back/src/protocol.ts. No server code or secrets.
 export type Role = 'admin' | 'moderator' | 'member';
-export type User = { id: string; nickname: string; role: Role; department: string | null; active: number };
+export type User = { id: string; nickname: string; role: Role; department: string | null; departments: string[]; active: number };
 export type Attachment = { id: string; name: string; size: number };
-export type Channel = { channel: string; name: string };
+export type Department = { channel: string; name: string };
+export type Channel = Department & { department: string | null; kind: 'chat' | 'channel'; canWrite: boolean };
 export type Member = { nickname: string; prefix: string };
 export type Command =
   | { type: 'join' | 'part' | 'names'; channel: string }
@@ -15,6 +16,8 @@ export type ServerEvent =
   | { type: 'names'; channel: string; members: Member[] }
   | { type: 'topic'; channel: string; text: string }
   | { type: 'error'; code: string; message: string }
+  | { type: 'directory_changed' | 'resync' }
+  | { type: 'activity_changed'; ids: number[] }
   | { type: 'pong' };
 
 export const byteLength = (text: string) => new TextEncoder().encode(text).length;
@@ -23,10 +26,11 @@ export const validChannel = (text: string) => /^#[a-z0-9][a-z0-9_-]{0,47}$/.test
 export const validMessage = (text: string) => text.trim().length > 0 && byteLength(text) <= 350 && !/[\x00-\x1f\x7f]/.test(text);
 
 const errors: Record<string, string> = {
+  STALE_MEMBERSHIP: 'Другой администратор уже изменил состав. Изменения не сохранены. Откройте обновлённую карточку и проверьте назначения.',
   FORBIDDEN: 'Недостаточно прав для этого действия.', REGISTRATION_CLOSED: 'Аккаунты создаёт администратор сети.',
   LAST_ADMIN: 'Нельзя отключить или понизить последнего администратора.', NOT_FOUND: 'Объект не найден или недоступен.',
   STORAGE_FULL: 'Хранилище файлов заполнено. Обратитесь к администратору.',
-  ALREADY_EXISTS: 'Такой отдел уже существует.', MESSAGE_PENDING: 'Дождитесь подтверждения сообщения.',
+  ALREADY_EXISTS: 'Этот адрес уже занят. Выберите другой.', MESSAGE_PENDING: 'Дождитесь подтверждения сообщения.',
   STORAGE_ERROR: 'Не удалось сохранить сообщение. Повторите отправку.', MESSAGE_TIMEOUT: 'Подтверждение не получено. Проверьте историю перед повтором.',
   NOT_JOINED: 'Сначала войдите в чат.',
 
