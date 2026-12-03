@@ -1,31 +1,44 @@
 use crate::{
+    activity::{Activity, EMOJI},
     api::Login,
     model::*,
-    worker::{self, Command, Event as Update},
+    receipts::{DisplayMap, Dwell, Evidence, Lease, ReadQueue, Transcript},
+    viewport::{self, Surface},
+    worker::{self, Action, Command, Event as Update},
 };
 use native_windows_derive::NwgUi;
 use nwg::NativeUi;
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     path::PathBuf,
-    sync::mpsc,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::Instant,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+// One inspector displays one complete message. Closing or replacing it cancels queued reads.
+struct Inspection {
+    id: i64,
+    open: Arc<AtomicBool>,
+    summary: Option<Activity>,
+    busy: bool,
+    dirty: bool,
+    map: DisplayMap,
+}
 #[derive(Default)]
-struct View {
-    account: Option<User>,
-    chats: Vec<(String, String)>,
-    shown: Vec<String>,
-    target: String,
-    timeline: Timeline,
-    drafts: HashMap<String, String>,
-    unseen: HashMap<String, u32>,
-    attachments: Vec<Attachment>,
-    connected: bool,
-    joined: bool,
-    pending: bool,
+struct MessageChoice {
+    id: i64,
+    label: String,
+}
+impl std::fmt::Display for MessageChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
 }
 
 #[derive(Default, NwgUi)]
@@ -81,6 +94,11 @@ pub struct App {
     #[nwg_control(parent:window,readonly:true,flags:"VISIBLE|VSCROLL|AUTOVSCROLL|TAB_STOP",limit:160000)]
     history: nwg::TextBox,
     #[nwg_control(parent:window)]
+    messages: nwg::ComboBox<MessageChoice>,
+    #[nwg_control(parent:window,text:"Сведения…")]
+    #[nwg_events(OnButtonClick:[App::inspect])]
+    inspect_btn: nwg::Button,
+    #[nwg_control(parent:window)]
     files: nwg::ComboBox<String>,
     #[nwg_control(parent:window,text:"Сохранить…")]
     #[nwg_events(OnButtonClick:[App::save_file])]
@@ -102,6 +120,32 @@ pub struct App {
     #[nwg_control(parent:window,text:"Выйти")]
     #[nwg_events(OnButtonClick:[App::logout])]
     logout_btn: nwg::Button,
+    #[nwg_control(parent:window,text:"Веб-клиент ↗")]
+    #[nwg_events(OnButtonClick:[App::open_web])]
+    web_btn: nwg::Button,
+
+    #[nwg_control(parent:Some(&data.window),size:(488,370),title:"Сведения о сообщении",flags:"WINDOW",center:true)]
+    #[nwg_events(OnWindowClose:[App::close_panel(SELF,EVT_DATA)])]
+    inspector: nwg::Window,
+    #[nwg_control(parent:inspector,position:(12,12),size:(464,100),readonly:true,flags:"VISIBLE|VSCROLL|TAB_STOP")]
+    inspected_message: nwg::TextBox,
+    #[nwg_control(parent:inspector,position:(12,121),size:(464,156),readonly:true,flags:"VISIBLE|VSCROLL|TAB_STOP",limit:240000)]
+    activity_text: nwg::TextBox,
+    #[nwg_control(parent:inspector,position:(12,288),size:(76,230))]
+    #[nwg_events(OnComboxBoxSelection:[App::activity_controls])]
+    emoji: nwg::ComboBox<String>,
+    #[nwg_control(parent:inspector,position:(96,287),size:(152,29),text:"Добавить реакцию")]
+    #[nwg_events(OnButtonClick:[App::react])]
+    react_btn: nwg::Button,
+    #[nwg_control(parent:inspector,position:(257,287),size:(219,29),text:"Отметить прочитанным")]
+    #[nwg_events(OnButtonClick:[App::mark_read])]
+    read_btn: nwg::Button,
+    #[nwg_control(parent:inspector,position:(12,327),size:(130,29),text:"Обновить")]
+    #[nwg_events(OnButtonClick:[App::refresh_inspection])]
+    refresh_btn: nwg::Button,
+    #[nwg_control(parent:inspector,position:(346,327),size:(130,29),text:"Закрыть")]
+    #[nwg_events(OnButtonClick:[App::hide_panel])]
+    close_btn: nwg::Button,
     #[nwg_control(parent:login)]
     #[nwg_events(OnNotice:[App::receive])]
     notice: nwg::Notice,
@@ -111,9 +155,132 @@ pub struct App {
     ca: RefCell<Option<PathBuf>>,
     state: RefCell<View>,
     filtering: Cell<bool>,
+    panel: RefCell<Option<Inspection>>,
+    web_url: RefCell<Option<reqwest::Url>>,
+    epoch: Arc<AtomicU64>,
+    main_revision: Arc<AtomicU64>,
+    panel_revision: Arc<AtomicU64>,
+    display_map: RefCell<DisplayMap>,
+    dwell: RefCell<Dwell<(u64, u64, Evidence)>>,
+    receipts: RefCell<ReadQueue>,
+    scope: Cell<u64>,
 }
 
 impl App {
+    fn invalidate(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    fn change_view(&self) {
+        self.invalidate();
+        self.scope.set(0);
+        self.receipts.borrow_mut().change_view();
+    }
+    fn receipt_tick(&self) {
+        let now = Instant::now();
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let display = viewport::display();
+        let sampled = (|| {
+            let scope = self.scope.get();
+            if scope == 0 || display & 1 == 0 {
+                return None;
+            }
+            // A timer in a nested/modal message loop must not borrow a half-rendered view.
+            let s = self.state.try_borrow().ok()?;
+            if !s.connected || !s.directory.contains(&s.target) || s.account.is_none() {
+                return None;
+            }
+            let queue = self.receipts.try_borrow().ok()?;
+            if !queue.available(now) {
+                return None;
+            }
+            let owner = self.window.handle.hwnd()? as usize;
+            let inspector = Surface {
+                owner,
+                top: self.inspector.handle.hwnd()? as usize,
+                edit: self.inspected_message.handle.hwnd()? as usize,
+            };
+            let main = Surface {
+                owner,
+                top: owner,
+                edit: self.history.handle.hwnd()? as usize,
+            };
+            let sample = |surface: Surface, map: &DisplayMap, revision: &AtomicU64| {
+                let spans: Vec<_> = map
+                    .spans(revision.load(Ordering::Acquire))?
+                    .iter()
+                    .filter(|b| !queue.seen(b.id))
+                    .cloned()
+                    .collect();
+                Some((surface, map.len, surface.sample(map.len, &spans)?))
+            };
+            let (surface, len, evidence) = if inspector.foreground() {
+                let p = self.panel.try_borrow().ok()?;
+                let p = p.as_ref()?;
+                if !s.timeline.messages.contains_key(&p.id) {
+                    return None;
+                }
+                sample(inspector, &p.map, &self.panel_revision)?
+            } else if main.foreground() {
+                let map = self.display_map.try_borrow().ok()?;
+                sample(main, &map, &self.main_revision)?
+            } else {
+                return None;
+            };
+            if self.epoch.load(Ordering::Acquire) != epoch || viewport::display() != display {
+                return None;
+            }
+            Some((surface, len, evidence, scope, s.target.clone()))
+        })();
+        let proof = sampled
+            .as_ref()
+            .map(|(_, _, e, _, _)| (epoch, display, e.clone()));
+        if !self.dwell.borrow_mut().observe(now, proof) {
+            return;
+        }
+        let Some((surface, len, evidence, scope, target)) = sampled else {
+            return;
+        };
+        let Some(ticket) = self.receipts.borrow_mut().begin(now) else {
+            return;
+        };
+        let epoch_clock = self.epoch.clone();
+        let spans = evidence
+            .bodies
+            .iter()
+            .map(|(b, _)| b.clone())
+            .collect::<Vec<_>>();
+        let lease = Lease {
+            epoch,
+            sample: evidence,
+            issued: now,
+        };
+        self.queue(Command::VisibleRead(
+            target,
+            scope,
+            ticket,
+            Box::new(move || {
+                if epoch_clock.load(Ordering::Acquire) != epoch
+                    || viewport::display() != display
+                    || lease.expired(Instant::now())
+                {
+                    return Vec::new();
+                }
+                let fresh = surface.sample(len, &spans);
+                if surface.foreground()
+                    && viewport::display() == display
+                    && lease.valid(
+                        epoch_clock.load(Ordering::Acquire),
+                        Instant::now(),
+                        fresh.as_ref(),
+                    )
+                {
+                    spans.into_iter().map(|b| b.id).collect()
+                } else {
+                    Vec::new()
+                }
+            }),
+        ));
+    }
     fn start(&self) {
         if let Some(saved) = crate::preferences::Preferences::load() {
             self.address.set_text(&saved.address);
@@ -124,6 +291,9 @@ impl App {
             }
             self.ca.replace(saved.ca_file);
         }
+        self.emoji
+            .set_collection(EMOJI.iter().map(|s| s.to_string()).collect());
+        self.emoji.set_selection(Some(0));
         let (tx, commands) = unbounded_channel();
         let (events, rx) = mpsc::channel();
         self.tx.replace(Some(tx));
@@ -161,13 +331,16 @@ impl App {
                 self.$c.set_size(($w).max(1) as u32, ($h).max(1) as u32);
             }};
         }
-        place!(caption, 12, 12, left, 23);
+        place!(caption, 12, 12, left - 100, 23);
+        place!(web_btn, 12 + left - 100, 7, 100, 29);
         place!(search, 12, 42, left, 29);
         place!(chats, 12, 77, left, h - 126);
         place!(title, x, 15, right - 162, 24);
         place!(earlier, w - 164, 8, 72, 30);
         place!(newest, w - 86, 8, 74, 30);
-        place!(history, x, 44, right, h - 178);
+        place!(history, x, 44, right, h - 214);
+        place!(messages, x, h - 163, right - 108, 188);
+        place!(inspect_btn, w - 113, h - 164, 101, 28);
         place!(files, x, h - 127, right - 108, 180);
         place!(save, w - 113, h - 128, 101, 28);
         place!(draft, x, h - 89, right - 164, 34);
@@ -234,7 +407,9 @@ impl App {
                     self.login_status.set_text(&e);
                     self.enter.set_enabled(true);
                 }
-                Update::Account(u, d) => {
+                Update::Account(u, d, url) => {
+                    self.change_view();
+                    self.web_url.replace(Some(url));
                     crate::preferences::Preferences {
                         address: self.address.text(),
                         nickname: u.nickname.clone(),
@@ -242,21 +417,8 @@ impl App {
                     }
                     .save();
                     let nick = u.nickname.clone();
-                    let mut chats: Vec<_> = d
-                        .channels
-                        .into_iter()
-                        .map(|c| (c.channel, c.name))
-                        .collect();
-                    chats.extend(
-                        d.users
-                            .into_iter()
-                            .filter(|v| v.nickname != nick)
-                            .map(|v| (v.nickname.clone(), v.nickname)),
-                    );
-                    let first = chats.first().map(|(t, _)| t.clone());
                     self.state.replace(View {
                         account: Some(u),
-                        chats,
                         ..Default::default()
                     });
                     self.password.set_text("");
@@ -268,9 +430,82 @@ impl App {
                     self.login.set_visible(false);
                     self.window.set_visible(true);
                     self.resize();
+                    self.directory(d);
+                }
+                Update::Directory(d, scope) => {
+                    self.invalidate();
+                    if self.scope.get() != 0 {
+                        self.scope.set(scope);
+                    }
+                    self.directory(d);
+                }
+                Update::VisibleReadDone(ticket, result) => {
+                    let refresh = result.as_ref().is_ok_and(|ids| {
+                        self.panel
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|p| ids.contains(&p.id))
+                    });
+                    self.receipts
+                        .borrow_mut()
+                        .finish(ticket, result, Instant::now());
+                    if refresh {
+                        self.refresh_inspection();
+                    }
+                }
+                Update::DirectoryUnavailable => {
+                    self.change_view();
+                    self.state.borrow_mut().suspend_directory(self.draft.text());
+                    self.hide_panel();
+                    self.draft.set_text("");
+                    self.title.set_text("Каталог недоступен");
+                    self.render();
                     self.filter();
-                    if let Some(t) = first {
-                        self.open(t);
+                    self.controls();
+                }
+                Update::Snapshot(t, page, scope) => {
+                    if self.state.borrow().target == t {
+                        self.scope.set(scope);
+                        self.state.borrow_mut().timeline.snapshot(page);
+                        self.render();
+                        self.controls();
+                        self.refresh_inspection();
+                    }
+                }
+                Update::ActivityChanged(ids) => {
+                    let affected = self
+                        .panel
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|p| ids.contains(&p.id));
+                    if affected {
+                        self.refresh_inspection();
+                    }
+                }
+                Update::Activity(t, id, result) => {
+                    if self.state.borrow().target != t {
+                        continue;
+                    }
+                    let mut panel = self.panel.borrow_mut();
+                    let Some(p) = panel.as_mut().filter(|p| p.id == id) else {
+                        continue;
+                    };
+                    p.busy = false;
+                    match result {
+                        Ok((a, d)) => {
+                            self.activity_text.set_text(&d.describe(&a));
+                            p.summary = Some(a);
+                        }
+                        Err(e) => {
+                            self.activity_text.set_text(&e);
+                            p.summary = None;
+                        }
+                    }
+                    let again = std::mem::take(&mut p.dirty);
+                    drop(panel);
+                    self.activity_controls();
+                    if again {
+                        self.refresh_inspection();
                     }
                 }
                 Update::Connected => {
@@ -279,6 +514,8 @@ impl App {
                     self.controls();
                 }
                 Update::Disconnected(e) => {
+                    self.change_view();
+                    self.hide_panel();
                     {
                         let mut s = self.state.borrow_mut();
                         s.connected = false;
@@ -289,9 +526,13 @@ impl App {
                     self.controls();
                 }
                 Update::LoggedOut => {
+                    self.change_view();
+                    self.hide_panel();
+                    self.web_url.take();
                     self.state.replace(View::default());
                     self.draft.set_text("");
-                    self.history.set_text("");
+                    self.render();
+                    self.filter();
                     self.window.set_visible(false);
                     self.enter.set_enabled(true);
                     self.login_status.set_text("Вы вышли из аккаунта.");
@@ -324,8 +565,11 @@ impl App {
                         }
                     } else {
                         let mut s = self.state.borrow_mut();
-                        if !s.chats.iter().any(|(key, _)| key == &t) {
-                            s.chats.push((t.clone(), t.clone()));
+                        if !s.directory.contains(&t) {
+                            if t.starts_with('#') {
+                                continue;
+                            }
+                            s.directory.conversations.push(t.clone());
                         }
                         *s.unseen.entry(t).or_default() += 1;
                         drop(s);
@@ -354,6 +598,34 @@ impl App {
             }
         }
     }
+    fn directory(&self, d: Directory) {
+        let mut s = self.state.borrow_mut();
+        let removed = s.replace_directory(d);
+        let first = s
+            .target
+            .is_empty()
+            .then(|| {
+                s.directory
+                    .rows(&s.account.as_ref()?.nickname, "")
+                    .into_iter()
+                    .find_map(|(key, _)| key)
+            })
+            .flatten();
+        let name = s.title();
+        drop(s);
+        if removed {
+            self.change_view();
+            self.hide_panel();
+            self.draft.set_text("");
+            self.render();
+        }
+        self.title.set_text(&name);
+        self.filter();
+        self.controls();
+        if let Some(t) = first {
+            self.open(t);
+        }
+    }
     fn filter(&self) {
         if self.filtering.replace(true) {
             return;
@@ -362,19 +634,27 @@ impl App {
         let mut s = self.state.borrow_mut();
         let mut keys = Vec::new();
         let mut labels = Vec::new();
-        for (key, name) in &s.chats {
-            if !name.to_lowercase().contains(&query) && !key.contains(&query) {
-                continue;
-            }
-            let n = s.unseen.get(key).copied().unwrap_or(0);
-            labels.push(if n > 0 {
-                format!("{name}  ({n})")
+        let me = s
+            .account
+            .as_ref()
+            .map(|u| u.nickname.as_str())
+            .unwrap_or("");
+        for (key, name) in s.directory.rows(me, &query) {
+            let n = key
+                .as_ref()
+                .and_then(|k| s.unseen.get(k))
+                .copied()
+                .unwrap_or(0);
+            labels.push(if key.is_none() {
+                format!("— {name} —")
+            } else if n > 0 {
+                format!("  {name}  ({n})")
             } else {
-                name.clone()
+                format!("  {name}")
             });
-            keys.push(key.clone());
+            keys.push(key);
         }
-        let i = keys.iter().position(|k| k == &s.target);
+        let i = keys.iter().position(|k| k.as_deref() == Some(&s.target));
         s.shown = keys;
         drop(s);
         self.chats.set_collection(labels);
@@ -388,16 +668,19 @@ impl App {
         let t = self
             .chats
             .selection()
-            .and_then(|i| self.state.borrow().shown.get(i).cloned());
+            .and_then(|i| self.state.borrow().shown.get(i).cloned().flatten());
         if let Some(t) = t {
             self.open(t);
+        } else {
+            self.filter(); // A group heading is not a conversation.
         }
     }
     fn open(&self, t: String) {
         let mut s = self.state.borrow_mut();
-        if s.target == t {
+        if s.target == t || !s.directory.contains(&t) {
             return;
         }
+        self.change_view();
         let old = s.target.clone();
         if !old.is_empty() {
             s.drafts.insert(old, self.draft.text());
@@ -407,14 +690,9 @@ impl App {
         s.timeline = Timeline::default();
         s.joined = false;
         let draft = s.drafts.remove(&t).unwrap_or_default();
-        let name = s
-            .chats
-            .iter()
-            .find(|(k, _)| k == &t)
-            .map(|(_, n)| n.as_str())
-            .unwrap_or(&t)
-            .to_owned();
+        let name = s.title();
         drop(s);
+        self.hide_panel();
         self.title.set_text(&name);
         self.draft.set_text(&draft);
         self.render();
@@ -425,14 +703,13 @@ impl App {
     fn controls(&self) {
         let s = self.state.borrow();
         let online = s.connected && !s.target.is_empty();
-        let permitted =
-            s.target != "#announcements" || s.account.as_ref().is_some_and(|u| u.role != "member");
+        let permitted = s.may_post();
         let can = online && (!s.target.starts_with('#') || s.joined) && !s.pending && permitted;
         self.draft.set_enabled(can);
         self.draft.set_placeholder_text(Some(if permitted {
             "Сообщение"
         } else {
-            "Объявления публикуют модераторы"
+            "Только для чтения"
         }));
         self.attach.set_enabled(can);
         self.send_btn.set_enabled(can);
@@ -441,16 +718,24 @@ impl App {
         self.earlier
             .set_enabled(online && s.timeline.older.is_some());
         self.newest.set_enabled(online);
+        self.inspect_btn
+            .set_enabled(online && !s.timeline.messages.is_empty());
         self.save.set_enabled(online && !s.attachments.is_empty());
     }
     fn render(&self) {
-        use std::fmt::Write;
+        self.invalidate();
         let mut s = self.state.borrow_mut();
-        let mut text = String::new();
+        let me = s
+            .account
+            .as_ref()
+            .map(|u| u.nickname.as_str())
+            .unwrap_or_default();
+        let transcript = Transcript::render(s.timeline.messages.values(), me);
+        self.receipts
+            .borrow_mut()
+            .retain(|id| s.timeline.messages.contains_key(&id));
         let mut files = Vec::new();
         for m in s.timeline.messages.values() {
-            let time = m.time.get(..16).unwrap_or(&m.time).replace('T', " ");
-            let _ = write!(text, "{}  ·  {} UTC\r\n{}\r\n\r\n", m.from, time, m.text);
             if let Some(f) = &m.attachment {
                 files.push(f.clone());
             }
@@ -467,12 +752,251 @@ impl App {
             .set_collection(files.iter().map(|f| f.name.clone()).collect());
         self.files.set_selection(i);
         s.attachments = files;
-        self.history.set_text(text.trim_end());
+        let selected = self.selected_message();
+        let choices: Vec<_> = s
+            .timeline
+            .messages
+            .values()
+            .rev()
+            .map(|m| MessageChoice {
+                id: m.id,
+                label: format!(
+                    "#{} · {}: {}",
+                    m.id,
+                    m.from,
+                    m.text.chars().take(55).collect::<String>()
+                ),
+            })
+            .collect();
+        let i = choices
+            .iter()
+            .position(|c| Some(c.id) == selected)
+            .or_else(|| (!choices.is_empty()).then_some(0));
+        self.messages.set_collection(choices);
+        self.messages.set_selection(i);
+        self.inspect_btn.set_enabled(s.connected && i.is_some());
+        let evicted = self
+            .panel
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| !s.timeline.messages.contains_key(&p.id));
+        if evicted {
+            self.hide_panel();
+        }
+        if !evicted
+            && let Some(p) = self.panel.borrow_mut().as_mut()
+            && let Some(m) = s.timeline.messages.get(&p.id)
+        {
+            let me = s
+                .account
+                .as_ref()
+                .map(|u| u.nickname.as_str())
+                .unwrap_or_default();
+            p.map = Self::show_transcript(
+                &self.inspected_message,
+                &self.panel_revision,
+                Transcript::render([m], me),
+            );
+        }
+        self.display_map.replace(Self::show_transcript(
+            &self.history,
+            &self.main_revision,
+            transcript,
+        ));
         if !s.timeline.browsing_past {
             self.history.scroll_lastline();
         }
         self.save
             .set_enabled(s.connected && !s.attachments.is_empty());
+    }
+    fn show_transcript(edit: &nwg::TextBox, revision: &AtomicU64, doc: Transcript) -> DisplayMap {
+        edit.set_text(&doc.text);
+        let exact = edit.text() == doc.text;
+        doc.bind(revision.load(Ordering::Acquire), exact)
+    }
+    fn selected_message(&self) -> Option<i64> {
+        self.messages
+            .selection()
+            .and_then(|i| self.messages.collection().get(i).map(|c| c.id))
+    }
+    fn inspect(&self) {
+        let Some(id) = self.selected_message() else {
+            return;
+        };
+        let s = self.state.borrow();
+        let Some(m) = s
+            .timeline
+            .messages
+            .get(&id)
+            .filter(|_| s.connected && (1..=crate::receipts::MAX_ID).contains(&id))
+        else {
+            return;
+        };
+        let text = Transcript::render(
+            [m],
+            s.account
+                .as_ref()
+                .map(|u| u.nickname.as_str())
+                .unwrap_or_default(),
+        );
+        drop(s);
+        self.hide_panel();
+        let map = Self::show_transcript(&self.inspected_message, &self.panel_revision, text);
+        self.activity_text.set_text("Загрузка…");
+        self.panel.replace(Some(Inspection {
+            id,
+            map,
+            open: Arc::new(AtomicBool::new(true)),
+            summary: None,
+            busy: false,
+            dirty: false,
+        }));
+        self.inspector.set_visible(true);
+        self.refresh_inspection();
+    }
+    fn close_panel(&self, data: &nwg::EventData) {
+        if let nwg::EventData::OnWindowClose(close) = data {
+            close.close(false);
+        }
+        self.hide_panel();
+    }
+    fn hide_panel(&self) {
+        self.invalidate();
+        if let Some(p) = self.panel.take() {
+            p.open.store(false, Ordering::Release);
+        }
+        self.inspector.set_visible(false);
+        self.inspected_message.set_text("");
+        self.activity_text.set_text("");
+    }
+    fn refresh_inspection(&self) {
+        let mut panel = self.panel.borrow_mut();
+        let Some(p) = panel.as_mut() else { return };
+        if p.busy {
+            p.dirty = true;
+            return;
+        }
+        drop(panel);
+        self.activity_action(Action::Inspect);
+    }
+    fn activity_action(&self, action: Action) {
+        let s = self.state.borrow();
+        let mut panel = self.panel.borrow_mut();
+        let Some(p) = panel.as_mut() else { return };
+        if !s.connected || p.busy || !s.timeline.messages.contains_key(&p.id) {
+            return;
+        }
+        p.busy = true;
+        let (target, id) = (s.target.clone(), p.id);
+        drop(panel);
+        drop(s);
+        self.activity_controls();
+        self.queue(Command::Activity(target, id, action));
+    }
+    fn activity_controls(&self) {
+        let panel = self.panel.borrow();
+        let s = self.state.borrow();
+        let p = panel.as_ref().filter(|p| !p.busy && s.connected);
+        let a = p.and_then(|p| p.summary.as_ref());
+        let can_read = a.is_some_and(|a| {
+            s.account
+                .as_ref()
+                .zip(s.timeline.messages.get(&a.id))
+                .is_some_and(|(u, m)| !a.read_by_me && u.nickname != m.from)
+        });
+        self.read_btn.set_enabled(can_read);
+        self.read_btn.set_text(if a.is_some_and(|a| a.read_by_me) {
+            "Уже прочитано"
+        } else {
+            "Отметить прочитанным"
+        });
+        let desired = self
+            .emoji
+            .selection()
+            .and_then(|i| EMOJI.get(i))
+            .and_then(|e| a?.desired_reaction(e));
+        self.react_btn.set_enabled(desired.is_some());
+        self.react_btn.set_text(if desired == Some(false) {
+            "Снять реакцию"
+        } else {
+            "Добавить реакцию"
+        });
+        self.refresh_btn.set_enabled(p.is_some());
+    }
+    fn react(&self) {
+        let Some(&emoji) = self.emoji.selection().and_then(|i| EMOJI.get(i)) else {
+            return;
+        };
+        let desired = self
+            .panel
+            .borrow()
+            .as_ref()
+            .and_then(|p| p.summary.as_ref()?.desired_reaction(emoji));
+        if let Some(active) = desired {
+            self.activity_action(Action::React(emoji, active));
+        }
+    }
+    fn mark_read(&self) {
+        let panel = self.panel.borrow();
+        let Some(p) = panel.as_ref() else { return };
+        let Some(a) = p.summary.as_ref() else { return };
+        let (Some(owner), Some(window), Some(body)) = (
+            self.window.handle.hwnd(),
+            self.inspector.handle.hwnd(),
+            self.inspected_message.handle.hwnd(),
+        ) else {
+            return;
+        };
+        // HWND values are opaque, not Rust-owned pointers. Recheck them on both the
+        // UI thread and the worker; never move GUI controls across threads.
+        let (owner, window, body) = (owner as usize, window as usize, body as usize);
+        let open = p.open.clone();
+        let visible = move || {
+            use winapi::um::winuser::{GetForegroundWindow, IsIconic, IsWindowVisible};
+            open.load(Ordering::Acquire)
+                && unsafe {
+                    GetForegroundWindow() as usize == window
+                        && IsIconic(owner as _) == 0
+                        && IsIconic(window as _) == 0
+                        && IsWindowVisible(owner as _) != 0
+                        && IsWindowVisible(window as _) != 0
+                        && IsWindowVisible(body as _) != 0
+                }
+        };
+        let s = self.state.borrow();
+        let Some((u, m)) = s.account.as_ref().zip(s.timeline.messages.get(&p.id)) else {
+            return;
+        };
+        if a.read_on_click(m.id, &m.from, &u.nickname, visible())
+            .is_none()
+        {
+            return;
+        }
+        drop(s);
+        drop(panel);
+        self.activity_action(Action::Read(Box::new(visible)));
+    }
+    fn open_web(&self) {
+        use winapi::um::{shellapi::ShellExecuteW, winuser::SW_SHOWNORMAL};
+        let Some(url) = self.web_url.borrow().clone() else {
+            return;
+        };
+        // The authenticated session's validated HTTPS origin; no cookie, token or shell command.
+        let wide: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
+        let open: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                self.window.handle.hwnd().unwrap_or(std::ptr::null_mut()),
+                open.as_ptr(),
+                wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result as isize <= 32 {
+            self.status.set_text(&format!("Откройте в браузере: {url}"));
+        }
     }
     fn send(&self) {
         if !self.send_btn.enabled() {
@@ -491,12 +1015,18 @@ impl App {
         self.queue(Command::Send(t, text));
     }
     fn attach(&self) {
+        if !self.attach.enabled() {
+            return;
+        }
+        let t = self.state.borrow().target.clone();
         if let Some(path) = self.file(
             &self.window,
             nwg::FileDialogAction::Open,
             "Отправить документ до 10 МиБ",
         ) {
-            let t = self.state.borrow().target.clone();
+            if !self.attach.enabled() || self.state.borrow().target != t {
+                return;
+            }
             self.state.borrow_mut().pending = true;
             self.controls();
             self.status.set_text("Отправляем документ…");
@@ -508,14 +1038,14 @@ impl App {
             .files
             .selection()
             .and_then(|i| self.state.borrow().attachments.get(i).cloned());
-        if let Some(f) = f {
-            if let Some(p) = self.file(
+        if let Some(f) = f
+            && let Some(p) = self.file(
                 &self.window,
                 nwg::FileDialogAction::Save,
                 &format!("Сохранить {}", f.name),
-            ) {
-                self.queue(Command::Download(f.id, p));
-            }
+            )
+        {
+            self.queue(Command::Download(f.id, p));
         }
     }
     fn older(&self) {
@@ -533,6 +1063,8 @@ impl App {
         self.queue(Command::Reconnect);
     }
     fn logout(&self) {
+        self.change_view();
+        self.hide_panel();
         self.queue(Command::Logout);
     }
 }
@@ -545,8 +1077,51 @@ pub fn run() {
     let _ = nwg::Font::set_global_family("Segoe UI");
     match App::build_ui(Default::default()) {
         Ok(app) => {
+            let app = Rc::new(app);
+            let weak = Rc::downgrade(&app);
+            let mut guards = Vec::new();
+            // Install all lifetime/scroll/text invalidators or leave automatic receipts off.
+            let notifications = (|| {
+                let watches = [
+                    (&app.window.handle, None, Some(app.history.handle.hwnd()?)),
+                    (
+                        &app.inspector.handle,
+                        None,
+                        Some(app.inspected_message.handle.hwnd()?),
+                    ),
+                    (&app.history.handle, Some(app.main_revision.clone()), None),
+                    (
+                        &app.inspected_message.handle,
+                        Some(app.panel_revision.clone()),
+                        None,
+                    ),
+                ];
+                for (handle, revision, child) in watches {
+                    guards.push(viewport::watch(handle, app.epoch.clone(), revision, child).ok()?);
+                    if !nwg::has_raw_handler(handle, viewport::WATCH_ID) {
+                        return None;
+                    }
+                }
+                guards.push(
+                    viewport::timer(&app.login.handle, move || {
+                        if let Some(app) = weak.upgrade() {
+                            app.receipt_tick();
+                        }
+                    })
+                    .ok()?,
+                );
+                if !nwg::has_raw_handler(&app.login.handle, viewport::WATCH_ID) {
+                    return None;
+                }
+                viewport::Notifications::start(app.window.handle.hwnd()?, app.login.handle.hwnd()?)
+            })();
             app.start();
             nwg::dispatch_thread_events();
+            app.change_view();
+            drop(notifications);
+            for h in guards.into_iter().rev() {
+                let _ = nwg::unbind_raw_event_handler(&h);
+            }
         }
         Err(e) => {
             nwg::error_message("Шифр-связь", &e.to_string());

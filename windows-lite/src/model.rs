@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct User {
@@ -10,15 +10,122 @@ pub struct User {
 pub struct Channel {
     pub channel: String,
     pub name: String,
+    pub kind: Option<RoomKind>,
+    pub department: Option<String>,
+    #[serde(rename = "canWrite")]
+    pub can_write: Option<bool>,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum RoomKind {
+    Chat,
+    Channel,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct Department {
+    pub channel: String,
+    pub name: String,
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct Contact {
     pub nickname: String,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct Directory {
     pub channels: Vec<Channel>,
+    pub departments: Option<Vec<Department>>,
+    #[serde(default)]
     pub users: Vec<Contact>,
+    #[serde(default)]
+    pub conversations: Vec<String>,
+}
+impl Directory {
+    pub fn room(&self, target: &str) -> Option<&Channel> {
+        self.channels.iter().find(|room| room.channel == target)
+    }
+    pub fn contains(&self, target: &str) -> bool {
+        if target.starts_with('#') {
+            return self.room(target).is_some();
+        }
+        !target.is_empty()
+            && (self.users.iter().any(|u| u.nickname == target)
+                || self.conversations.iter().any(|n| n == target))
+    }
+    pub fn may_post(&self, target: &str, user: &User) -> bool {
+        if !target.starts_with('#') {
+            return target != user.nickname && self.contains(target);
+        }
+        self.room(target).is_some_and(|room| {
+            room.can_write.unwrap_or_else(|| {
+                // Only the old directory (no workspace metadata) used role-based announcements.
+                self.departments.is_none()
+                    && room.kind.is_none()
+                    && room.department.is_none()
+                    && (target != "#announcements"
+                        || matches!(user.role.as_str(), "admin" | "moderator"))
+            })
+        })
+    }
+    /// Headings intentionally have no target and can never become broker subscriptions.
+    pub fn rows(&self, me: &str, query: &str) -> Vec<(Option<String>, String)> {
+        let query = query.to_lowercase();
+        let mut rows = Vec::new();
+        let mut group = |name: &str, entries: Vec<(&str, String)>| {
+            let all = name.to_lowercase().contains(&query);
+            let start = rows.len();
+            for (key, label) in entries {
+                if all
+                    || key.to_lowercase().contains(&query)
+                    || label.to_lowercase().contains(&query)
+                {
+                    if rows.len() == start {
+                        rows.push((None, name.to_owned()));
+                    }
+                    rows.push((Some(key.to_owned()), label));
+                }
+            }
+        };
+        let mut buckets: BTreeMap<Option<&str>, Vec<_>> = BTreeMap::new();
+        for room in &self.channels {
+            let kind = if room.kind == Some(RoomKind::Channel) {
+                "Канал"
+            } else {
+                "Чат"
+            };
+            buckets
+                .entry(room.department.as_deref())
+                .or_default()
+                .push((room.channel.as_str(), format!("{kind} · {}", room.name)));
+        }
+        group("Вне отделов", buckets.remove(&None).unwrap_or_default());
+        for department in self.departments.iter().flatten() {
+            group(
+                &department.name,
+                buckets
+                    .remove(&Some(&department.channel))
+                    .unwrap_or_default(),
+            );
+        }
+        for (id, entries) in buckets {
+            if let Some(id) = id {
+                group(id, entries);
+            }
+        }
+        let mut seen = HashSet::new();
+        group(
+            "Личные сообщения",
+            self.users
+                .iter()
+                .map(|u| &u.nickname)
+                .chain(&self.conversations)
+                .filter(|n| {
+                    !n.is_empty() && !n.starts_with('#') && n.as_str() != me && seen.insert(*n)
+                })
+                .map(|n| (n.as_str(), n.to_owned()))
+                .collect(),
+        );
+        rows
+    }
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct Attachment {
@@ -40,6 +147,69 @@ pub struct Page {
     pub next: Option<i64>,
 }
 
+#[derive(Default)]
+pub struct View {
+    pub account: Option<User>,
+    pub directory: Directory,
+    pub shown: Vec<Option<String>>,
+    pub target: String,
+    pub timeline: Timeline,
+    pub drafts: HashMap<String, String>,
+    pub unseen: HashMap<String, u32>,
+    pub attachments: Vec<Attachment>,
+    pub connected: bool,
+    pub joined: bool,
+    pub pending: bool,
+}
+impl View {
+    pub fn may_post(&self) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|u| self.directory.may_post(&self.target, u))
+    }
+    pub fn title(&self) -> String {
+        if self.target.is_empty() {
+            return "Нет доступного чата".into();
+        }
+        let name = self
+            .directory
+            .room(&self.target)
+            .map(|r| r.name.as_str())
+            .unwrap_or(&self.target);
+        if self.may_post() {
+            name.into()
+        } else {
+            format!("{name} · Только чтение")
+        }
+    }
+    fn clear_open(&mut self) {
+        self.target.clear();
+        self.timeline = Timeline::default();
+        self.attachments.clear();
+        self.joined = false;
+    }
+    pub fn suspend_directory(&mut self, draft: String) {
+        // Network errors do not establish revocation. Keep drafts in memory, but do
+        // not expose a target or its history until a successful catalog validates it.
+        if !self.target.is_empty() {
+            self.drafts.insert(self.target.clone(), draft);
+        }
+        self.clear_open();
+        self.directory = Directory::default();
+    }
+    /// Return true if controls showing the old conversation must also be cleared.
+    pub fn replace_directory(&mut self, next: Directory) -> bool {
+        self.drafts.retain(|t, _| next.contains(t));
+        self.unseen.retain(|t, _| next.contains(t));
+        let removed = !self.target.is_empty() && !next.contains(&self.target);
+        if removed {
+            self.clear_open();
+        }
+        self.directory = next;
+        removed
+    }
+}
+
 /// Only the open conversation keeps message bodies. Older pages are fetched on demand.
 #[derive(Default)]
 pub struct Timeline {
@@ -48,6 +218,10 @@ pub struct Timeline {
     pub browsing_past: bool,
 }
 impl Timeline {
+    pub fn snapshot(&mut self, page: Page) {
+        self.messages.clear();
+        self.page(page, None);
+    }
     pub fn live(&mut self, m: Letter) {
         if self.browsing_past {
             return;
@@ -136,6 +310,154 @@ mod tests {
         );
         t.live(letter(121));
         assert_eq!(t.messages.len(), 20);
+    }
+    #[test]
+    fn groups_authorized_rooms_by_department_and_keeps_direct_history() {
+        let d: Directory = serde_json::from_value(serde_json::json!({
+            "departments":[{"channel":"#eng","name":"Инженеры"},{"channel":"#ops","name":"Смена"}],
+            "channels":[
+                {"channel":"#ops-news","name":"Новости","kind":"channel","department":"#ops","canWrite":false},
+                {"channel":"#coffee","name":"Кофе","kind":"chat","department":null,"canWrite":true},
+                {"channel":"#eng-help","name":"Помощь","kind":"chat","department":"#eng","canWrite":true}],
+            "users":[{"nickname":"me"},{"nickname":"bob"}],"conversations":["archived","bob"]
+        })).unwrap();
+        let rows = d.rows("me", "");
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|(key, name)| (key.as_deref(), name.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (None, "Вне отделов"),
+                (Some("#coffee"), "Чат · Кофе"),
+                (None, "Инженеры"),
+                (Some("#eng-help"), "Чат · Помощь"),
+                (None, "Смена"),
+                (Some("#ops-news"), "Канал · Новости"),
+                (None, "Личные сообщения"),
+                (Some("bob"), "bob"),
+                (Some("archived"), "archived")
+            ]
+        );
+        assert_eq!(d.rows("me", "СМЕНА"), rows[4..6]);
+        assert!(d.rows("me", "not found").is_empty());
+    }
+    #[test]
+    fn write_capability_comes_from_the_current_directory_not_role_or_room_kind() {
+        let admin = User {
+            nickname: "alice".into(),
+            role: "admin".into(),
+        };
+        let member = User {
+            nickname: "bob".into(),
+            role: "member".into(),
+        };
+        let modern: Directory =
+            serde_json::from_value(serde_json::json!({"departments":[], "channels":[
+            {"channel":"#quiet","name":"Quiet","kind":"chat","canWrite":false},
+            {"channel":"#announcements","name":"News","kind":"channel","canWrite":true},
+            {"channel":"#incomplete","name":"Missing flag"}], "users":[{"nickname":"peer"}]}))
+            .unwrap();
+        assert!(!modern.may_post("#quiet", &admin));
+        assert!(modern.may_post("#announcements", &member));
+        assert!(!modern.may_post("#incomplete", &admin));
+        assert!(!modern.may_post("#revoked", &admin));
+        assert!(modern.may_post("peer", &member));
+        assert!(!modern.may_post("", &member));
+        let old: Directory = serde_json::from_value(serde_json::json!({"channels":[
+            {"channel":"#general","name":"Chat"},{"channel":"#announcements","name":"News"}], "users":[]})).unwrap();
+        assert!(old.may_post("#general", &member));
+        assert!(!old.may_post("#announcements", &member));
+        assert!(old.may_post("#announcements", &admin));
+    }
+    #[test]
+    fn a_revoked_room_loses_its_open_history_attachments_draft_and_counter() {
+        let mut v = View {
+            target: "#revoked".into(),
+            joined: true,
+            ..Default::default()
+        };
+        v.timeline.live(letter(71));
+        v.attachments.push(Attachment {
+            id: "file".into(),
+            name: "secret".into(),
+        });
+        v.drafts.insert("#revoked".into(), "draft".into());
+        v.drafts.insert("bob".into(), "keep".into());
+        v.unseen.insert("#revoked".into(), 5);
+        let d = || {
+            serde_json::from_value(serde_json::json!({"channels":[],"users":[{"nickname":"bob"}]}))
+                .unwrap()
+        };
+        assert!(v.replace_directory(d()));
+        assert!(
+            v.target.is_empty()
+                && !v.joined
+                && v.attachments.is_empty()
+                && v.timeline.messages.is_empty()
+        );
+        assert!(!v.drafts.contains_key("#revoked") && !v.unseen.contains_key("#revoked"));
+        assert_eq!(v.drafts["bob"], "keep");
+        v.target = "bob".into();
+        v.timeline.live(letter(72));
+        assert!(!v.replace_directory(d()));
+        assert!(v.timeline.messages.contains_key(&72));
+    }
+    #[test]
+    fn permission_downgrade_keeps_the_open_room_but_labels_it_read_only() {
+        let mut v = View {
+            target: "#team".into(),
+            account: Some(User {
+                nickname: "bob".into(),
+                role: "admin".into(),
+            }),
+            ..Default::default()
+        };
+        let dir = |flag| {
+            serde_json::from_value(serde_json::json!({"departments":[], "channels":[
+            {"channel":"#team","name":"Сводки","kind":"channel","canWrite":flag}]}))
+            .unwrap()
+        };
+        v.replace_directory(dir(true));
+        assert_eq!(v.title(), "Сводки");
+        v.timeline.live(letter(7));
+        assert!(!v.replace_directory(dir(false)));
+        assert_eq!(v.title(), "Сводки · Только чтение");
+        assert!(v.timeline.messages.contains_key(&7));
+    }
+    #[test]
+    fn failed_directory_refresh_hides_stale_content_without_losing_an_authorized_draft() {
+        let mut v = View {
+            target: "#room".into(),
+            joined: true,
+            ..Default::default()
+        };
+        v.timeline.live(letter(4));
+        v.suspend_directory("still typing".into());
+        assert!(
+            v.target.is_empty() && v.timeline.messages.is_empty() && !v.joined && !v.may_post()
+        );
+        let next = serde_json::from_value(
+            serde_json::json!({"channels":[{"channel":"#room","name":"Room","canWrite":true}]}),
+        )
+        .unwrap();
+        v.replace_directory(next);
+        assert_eq!(v.drafts["#room"], "still typing");
+        v.replace_directory(Directory::default());
+        assert!(!v.drafts.contains_key("#room"));
+    }
+    #[test]
+    fn resync_replaces_a_gapped_old_timeline_instead_of_splicing_unrelated_pages() {
+        let mut t = Timeline::default();
+        t.live(letter(7));
+        t.snapshot(Page {
+            messages: vec![letter(250), letter(251)],
+            next: Some(250),
+        });
+        assert_eq!(t.messages.keys().copied().collect::<Vec<_>>(), [250, 251]);
+        assert_eq!(t.older, Some(250));
+        assert!(!t.browsing_past);
     }
     #[test]
     fn validates_the_server_byte_limit() {
