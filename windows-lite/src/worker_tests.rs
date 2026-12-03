@@ -184,6 +184,26 @@ async fn socket_changes_reconcile_access_and_never_implicitly_write_receipts() {
             ))
             .unwrap();
         expect!(Event::VisibleReadDone(0,Ok(ids)) if ids.is_empty());
+        // The visibility proof was valid at enqueue, not when this single-thread worker runs it.
+        let shown = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let check = shown.clone();
+        commands
+            .send(Command::VisibleRead(
+                "#quiet".into(),
+                scope,
+                90,
+                Box::new(move || {
+                    if check.load(std::sync::atomic::Ordering::Acquire) {
+                        vec![42]
+                    } else {
+                        vec![]
+                    }
+                }),
+            ))
+            .unwrap();
+        shown.store(false, std::sync::atomic::Ordering::Release);
+        expect!(Event::VisibleReadDone(90,Ok(ids)) if ids.is_empty());
+        assert_eq!(count("/api/messages/read"), 1);
         for (ticket, t, ids) in [
             (1, "#quiet", vec![]),
             (2, "#wrong", vec![42]),
@@ -215,6 +235,15 @@ async fn socket_changes_reconcile_access_and_never_implicitly_write_receipts() {
         state.lock().unwrap().revoked = true;
         frame!(json!({"type":"directory_changed"}));
         expect!(Event::Directory(d,_) if !d.contains("#quiet"));
+        commands
+            .send(Command::VisibleRead(
+                "#quiet".into(),
+                scope,
+                91,
+                Box::new(|| panic!("revoked room was probed")),
+            ))
+            .unwrap();
+        expect!(Event::VisibleReadDone(91,Ok(ids)) if ids.is_empty());
         // A stale UI action after revocation must not fetch or write this room.
         commands
             .send(Command::Activity(

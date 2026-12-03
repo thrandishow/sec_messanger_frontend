@@ -22,6 +22,12 @@ public static class WinSmoke {
         IntPtr w=CreateWindowEx(0x08000008,"STATIC","",0x90000004u,r.l+(r.r-r.l)/3,r.t+15,7,23,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
         if(w==IntPtr.Zero) throw new Exception("Cannot create non-activating cover"); return w;
     }
+    public static void ShowBody(IntPtr edit,string text) {
+        int offset=Read(edit).IndexOf(text,StringComparison.Ordinal); if(offset<0) throw new Exception("Missing body");
+        IntPtr line,r; if(Msg(edit,0xC9,(IntPtr)offset,IntPtr.Zero,2,1500,out line)==IntPtr.Zero) throw new Exception("No native body line");
+        int delta=line.ToInt32()-2-Number(edit,0xCE).ToInt32();
+        if(Msg(edit,0xB6,IntPtr.Zero,(IntPtr)delta,2,1500,out r)==IntPtr.Zero)throw new Exception("Cannot scroll to body");
+    }
     public static bool SelectMessage(IntPtr parent,string prefix) {
         foreach(var c in Children(parent,"ComboBox")) {
             IntPtr i,chosen; if(Set(c,0x14C,(IntPtr)(-1),prefix,2,1500,out i)==IntPtr.Zero || i.ToInt64()<0) continue;
@@ -129,6 +135,7 @@ try {
     Focus-Window $chat
     $cover=[WinSmoke]::Cover($history)
     try {
+        [WinSmoke]::ShowBody($history,'Test history')
         if ([WinSmoke]::GetForegroundWindow() -ne $chat) {throw 'Overlay unexpectedly took foreground'}
         Start-Sleep -Milliseconds 1500
         Assert-Ids @()

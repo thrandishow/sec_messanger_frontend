@@ -1,6 +1,6 @@
 //! Visibility checks for our standard, Unicode, word-wrapped Win32 EDIT controls.
 //! No screenshots, accessibility services, content from other windows or persistent telemetry.
-use crate::receipts::{BATCH, Body, Evidence, Lines, Rect, clear_of};
+use crate::receipts::{BATCH, Body, Evidence, Lines, Rect, clear_of, same_pixel};
 use std::{
     mem::{size_of, zeroed},
     ptr::null_mut,
@@ -396,7 +396,13 @@ impl Surface {
                 (area.right - 1, area.bottom - 1),
                 ((area.left + area.right) / 2, (area.top + area.bottom) / 2),
             ] {
-                if WindowFromPoint(POINT { x, y }) != edit {
+                let mut p = POINT { x, y };
+                let physical = (LogicalToPhysicalPointForPerMonitorDPI(edit, &mut p) != 0)
+                    .then_some((p.x, p.y));
+                if !same_pixel((x, y), physical)
+                    || WindowFromPhysicalPoint(p) != edit
+                    || WindowFromPoint(POINT { x, y }) != edit
+                {
                     return None;
                 }
             }

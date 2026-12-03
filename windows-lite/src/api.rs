@@ -232,11 +232,7 @@ impl Session {
     // Only the visibility-checked dispatcher constructs automatic batches, never history().
     pub async fn mark_visible(&self, ids: &[i64]) -> Result<()> {
         ensure!(
-            !ids.is_empty()
-                && ids.len() <= crate::receipts::BATCH
-                && ids
-                    .iter()
-                    .all(|i| (1..=crate::receipts::MAX_ID).contains(i)),
+            crate::receipts::valid_batch(ids),
             "Неверная выборка видимых сообщений."
         );
         self.post_json("api/messages/read", json!({"ids":ids}))
@@ -443,6 +439,12 @@ mod tests {
                 &*details.reactions[0].users[0].nickname
             ),
             ("👍", "alice")
+        );
+        assert!(s.mark_visible(&[42, 42]).await.is_err());
+        assert!(
+            s.mark_visible(&[crate::receipts::MAX_ID + 1])
+                .await
+                .is_err()
         );
         s.mark_read(42).await.unwrap();
         s.set_reaction(42, "👍", false).await.unwrap();

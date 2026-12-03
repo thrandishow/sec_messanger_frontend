@@ -380,12 +380,7 @@ impl Delivered {
         }
     }
     fn admits(&self, ids: &[i64]) -> bool {
-        !ids.is_empty()
-            && ids.len() <= crate::receipts::BATCH
-            && ids
-                .iter()
-                .enumerate()
-                .all(|(i, id)| self.0.contains(id) && !ids[..i].contains(id))
+        crate::receipts::valid_batch(ids) && ids.iter().all(|id| self.0.contains(id))
     }
 }
 async fn fetch_snapshot(

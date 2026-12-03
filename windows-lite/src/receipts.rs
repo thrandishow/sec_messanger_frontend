@@ -2,6 +2,14 @@ use crate::model::Letter;
 
 pub const MAX_ID: i64 = 9_007_199_254_740_991;
 pub const BATCH: usize = 8;
+pub fn valid_batch(ids: &[i64]) -> bool {
+    !ids.is_empty()
+        && ids.len() <= BATCH
+        && ids
+            .iter()
+            .enumerate()
+            .all(|(i, id)| (1..=MAX_ID).contains(id) && !ids[..i].contains(id))
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Body {
     pub id: i64,
@@ -179,6 +187,11 @@ impl Lease {
             && fresh == Some(&self.sample)
             && !self.sample.bodies.is_empty()
     }
+}
+
+// Do not compare rounded, DPI-virtualized cover rectangles with native edit pixels.
+pub fn same_pixel(logical: (i32, i32), physical: Option<(i32, i32)>) -> bool {
+    physical == Some(logical)
 }
 
 pub fn clear_of(view: Rect, covers: impl IntoIterator<Item = Option<Rect>>) -> bool {
@@ -454,6 +467,12 @@ mod tests {
             }
             .complete(&flat, view)
         );
+    }
+    #[test]
+    fn uncertain_or_virtualized_screen_coordinates_do_not_certify_an_uncovered_edit() {
+        assert!(same_pixel((32, 17), Some((32, 17))));
+        assert!(!same_pixel((32, 17), Some((48, 26))));
+        assert!(!same_pixel((-25, 17), None));
     }
     fn msg(id: i64, from: &str, text: &str) -> crate::model::Letter {
         serde_json::from_value(
