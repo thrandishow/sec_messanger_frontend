@@ -8,6 +8,9 @@ mod preferences;
 mod qa_receipts;
 mod receipts;
 mod worker;
+mod workspace;
+#[cfg(test)]
+mod workspace_tls_tests;
 #[cfg(windows)]
 extern crate native_windows_gui as nwg;
 #[cfg(windows)]

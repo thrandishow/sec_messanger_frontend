@@ -4,8 +4,51 @@ import 'package:shifr_client/design.dart';
 import 'package:shifr_client/messenger.dart';
 
 import 'workspace_fixture.dart';
+import 'stream_test.dart' show SocketFixture;
+
+Future<void> finishLookup(WidgetTester tester) async {
+  for (final ms in [500, 1000, 2000, 4000]) {
+    await tester.pump(Duration(milliseconds: ms));
+    await tester.pump();
+  }
+  await tester.pumpAndSettle();
+}
 
 void main() {
+  testWidgets(
+    'room topic appears in header and room creator explains who can see and publish',
+    (tester) async {
+      final api = SocketFixture(), chat = api.asUser('admin');
+      addTearDown(chat.dispose);
+      await chat.start();
+      await chat.refreshDirectory();
+      chat.active = '#team';
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: appTheme(),
+          home: Messenger(chat: chat, logout: () async {}),
+        ),
+      );
+      api.socket.receive({
+        'type': 'topic',
+        'channel': '#team',
+        'text': 'Сроки проекта',
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('Сроки проекта'), findsWidgets);
+      await tester.tap(find.byTooltip('Новый диалог'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Создать комнату'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Канал'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('публикуют только'), findsOneWidget);
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Общее пространство'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('видят все сотрудники'), findsOneWidget);
+    },
+  );
+
   testWidgets(
     'group view shows department headings and distinguishes channels on the phone',
     (tester) async {
@@ -64,6 +107,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Создать'));
     await tester.pumpAndSettle();
+    await finishLookup(tester);
     expect(api.posts.single.body, {
       'name': 'Duty',
       'channel': '#duty',
@@ -101,6 +145,7 @@ void main() {
         if (initialFailure) api.onGet = (_, _) => throw StateError('offline');
         await tester.tap(find.text('Создать'));
         await tester.pumpAndSettle();
+        await finishLookup(tester);
         final retry = find.text('Повторить поиск');
         expect(api.posts.length, 1);
         expect(retry, findsOneWidget);
@@ -110,6 +155,7 @@ void main() {
         api.onGet = null;
         await tester.tap(retry);
         await tester.pumpAndSettle();
+        await finishLookup(tester);
         expect(retry, findsOneWidget);
         if (initialFailure) {
           (api.directory['channels'] as List).add({
@@ -146,9 +192,19 @@ void main() {
         );
         await tester.tap(find.byTooltip('Новый диалог'));
         await tester.pumpAndSettle();
-        expect(find.text('Общее пространство'), findsOneWidget);
-        expect(find.text('Операции'), findsOneWidget);
-        expect(find.text('Личные сообщения'), findsOneWidget);
+        for (final name in [
+          'Общее пространство',
+          'Операции',
+          'Личные сообщения',
+        ]) {
+          expect(
+            find.descendant(
+              of: find.byType(AlertDialog),
+              matching: find.text(name),
+            ),
+            findsOneWidget,
+          );
+        }
         expect(
           find.text('Создать комнату'),
           role == 'member' ? findsNothing : findsOneWidget,
@@ -166,7 +222,7 @@ void main() {
           );
           await tester.tap(find.text('Канал'));
           await tester.pumpAndSettle();
-          await tester.tap(find.text('Операции'));
+          await tester.tap(find.widgetWithText(ChoiceChip, 'Операции'));
           await tester.pumpAndSettle();
           api.onPost = (path, body) {
             if (path == '/api/rooms') {

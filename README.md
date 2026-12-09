@@ -3,7 +3,7 @@
 ## Лёгкая версия для Windows
 
 Для ПК с ограниченной памятью есть отдельный клиент чата на Rust с интерфейсом Win32.
-[Скачать EXE для x64 или x86](https://github.com/thrandishow/sec_messanger_frontend/releases/tag/v0.1.0) · [Вход и сборка](windows-lite/README.md).
+[Скачать EXE для x64 или x86 из последнего релиза](https://github.com/thrandishow/sec_messanger_frontend/releases/latest) · [Вход, переписка и окно «Разделы…»](windows-lite/README.md).
 
 ## Нативное приложение Flutter
 

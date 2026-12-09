@@ -1,8 +1,9 @@
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct User {
+    pub id: String,
     pub nickname: String,
     pub role: String,
 }
@@ -147,6 +148,60 @@ pub struct Page {
     pub next: Option<i64>,
 }
 
+/// Only the currently subscribed room can supply online DM choices. A global
+/// directory entry alone does not mean someone is online; a QUIT has no channel.
+#[derive(Clone, Debug, Default)]
+pub struct Presence {
+    pub joined: bool,
+    pub peers: BTreeSet<String>,
+}
+impl Presence {
+    pub fn update(&mut self, target: &str, me: &str, frame: &serde_json::Value) -> bool {
+        let kind = frame["type"].as_str().unwrap_or("");
+        if !target.starts_with('#') || (kind != "quit" && frame["channel"].as_str() != Some(target))
+        {
+            return false;
+        }
+        fn nickname(v: &serde_json::Value) -> Option<&str> {
+            v.as_str().filter(|s| {
+                (3..=24).contains(&s.len())
+                    && s.as_bytes()[0].is_ascii_lowercase()
+                    && s.bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+            })
+        }
+        if kind == "names" {
+            let Some(members) = frame["members"].as_array() else {
+                return false;
+            };
+            let mut peers: BTreeSet<_> = members
+                .iter()
+                .filter_map(|m| nickname(&m["nickname"]))
+                .map(str::to_owned)
+                .collect();
+            self.joined = peers.remove(me);
+            self.peers = if self.joined { peers } else { BTreeSet::new() };
+            return true;
+        }
+        let Some(who) = nickname(&frame["nickname"]) else {
+            return false;
+        };
+        match (kind, who == me) {
+            ("join", true) => {
+                self.joined = true;
+                true
+            }
+            ("part" | "quit", true) => {
+                *self = Self::default();
+                true
+            }
+            ("join", false) if self.joined => self.peers.insert(who.into()),
+            ("part" | "quit", false) => self.peers.remove(who),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct View {
     pub account: Option<User>,
@@ -157,11 +212,30 @@ pub struct View {
     pub drafts: HashMap<String, String>,
     pub unseen: HashMap<String, u32>,
     pub attachments: Vec<Attachment>,
+    pub https_verified: bool,
     pub connected: bool,
     pub joined: bool,
+    pub peers: Vec<String>,
     pub pending: bool,
 }
 impl View {
+    pub fn begin_session_check(&mut self, draft: String) {
+        self.https_verified = false;
+        self.connected = false;
+        self.pending = false;
+        self.suspend_directory(draft);
+        self.shown.clear();
+    }
+    pub fn workspace_available(&self) -> bool {
+        self.https_verified && self.account.is_some() && !self.pending
+    }
+    pub fn take_confirmed_room(&self, created: &mut Option<String>) -> Option<String> {
+        if self.workspace_available() && self.directory.room(created.as_deref()?).is_some() {
+            created.take()
+        } else {
+            None
+        }
+    }
     pub fn may_post(&self) -> bool {
         self.account
             .as_ref()
@@ -186,6 +260,7 @@ impl View {
         self.target.clear();
         self.timeline = Timeline::default();
         self.attachments.clear();
+        self.peers.clear();
         self.joined = false;
     }
     pub fn suspend_directory(&mut self, draft: String) {
@@ -257,6 +332,12 @@ pub fn readable_error(code: &str) -> String {
         "INVALID_INPUT" | "INVALID_COMMAND" => "Проверьте введённые данные.",
         "UNAUTHORIZED" => "Сессия завершилась. Войдите снова.",
         "FORBIDDEN" => "Недостаточно прав.",
+        "STALE_MEMBERSHIP" => "Состав отдела изменён другим администратором. Изменения не сохранены. Откройте обновлённую карточку.",
+        "STALE_RESOURCE" => "Материал или его папка изменились. Откройте запись заново и проверьте аудиторию.",
+        "FOLDER_NOT_EMPTY" => "Сначала перенесите или удалите все материалы папки.",
+        "LAST_ADMIN" => "Нельзя отключить или понизить последнего администратора.",
+        "ALREADY_EXISTS" | "NICKNAME_TAKEN" => "Это имя или адрес уже заняты.",
+        "STORAGE_FULL" => "Хранилище файлов заполнено.",
         "ORIGIN_DENIED" => "Проверьте адрес сервера в ALLOWED_ORIGINS.",
         "ALREADY_CONNECTED" | "BROKER_DUPLICATE_NICK" => {
             "Аккаунт открыт на другом устройстве. Закройте другой клиент."
@@ -346,10 +427,12 @@ mod tests {
     #[test]
     fn write_capability_comes_from_the_current_directory_not_role_or_room_kind() {
         let admin = User {
+            id: "a".into(),
             nickname: "alice".into(),
             role: "admin".into(),
         };
         let member = User {
+            id: "b".into(),
             nickname: "bob".into(),
             role: "member".into(),
         };
@@ -409,6 +492,7 @@ mod tests {
         let mut v = View {
             target: "#team".into(),
             account: Some(User {
+                id: "b".into(),
                 nickname: "bob".into(),
                 role: "admin".into(),
             }),
@@ -425,6 +509,39 @@ mod tests {
         assert!(!v.replace_directory(dir(false)));
         assert_eq!(v.title(), "Сводки · Только чтение");
         assert!(v.timeline.messages.contains_key(&7));
+    }
+    #[test]
+    fn pending_identity_check_has_no_private_view_and_logout_discards_all_drafts() {
+        let mut v = View {
+            account: Some(User {
+                id: "member-id".into(),
+                nickname: "alice".into(),
+                role: "member".into(),
+            }),
+            https_verified: true,
+            connected: false,
+            ..Default::default()
+        };
+        assert!(
+            v.workspace_available(),
+            "a verified HTTPS session does not need WSS"
+        );
+        v.connected = true;
+        v.target = "#private".into();
+        v.joined = true;
+        v.timeline.live(letter(71));
+        v.attachments.push(Attachment {
+            id: "fixture".into(),
+            name: "private".into(),
+        });
+        v.shown.push(Some(v.target.clone()));
+        v.begin_session_check("unsent".into());
+        assert!(!v.workspace_available() && !v.connected && !v.joined && v.target.is_empty());
+        assert!(v.shown.is_empty() && v.timeline.messages.is_empty() && v.attachments.is_empty());
+        assert!(!v.directory.contains("#private"));
+        assert_eq!(v.drafts["#private"], "unsent"); // not in a control while /me is pending
+        v = View::default(); // LoggedOut replaces, never reuses, the signed-in model.
+        assert!(v.account.is_none() && v.drafts.is_empty() && v.unseen.is_empty());
     }
     #[test]
     fn failed_directory_refresh_hides_stale_content_without_losing_an_authorized_draft() {

@@ -30,6 +30,7 @@ class Directory {
 }
 
 List<Json> rows(Json data, String key) => (data[key] as List).cast<Json>();
+final peerNickname = RegExp(r'^[a-z][a-z0-9_]{2,23}$');
 final roomAddress = RegExp(r'^#[a-z0-9][a-z0-9_-]{0,47}$');
 
 const reactionPalette = [

@@ -66,6 +66,68 @@ Future<void> editRow(WidgetTester tester, String title) async {
 
 void main() {
   testWidgets(
+    'a deleted resource closes the stale editor and reloads instead of allowing an obsolete retry',
+    (tester) async {
+      var removed = false;
+      final (:api, chat: _) = await showCatalog(
+        tester,
+        () => {
+          'folders': [if (!removed) folder('a', 'Архив', 5)],
+          'items': [],
+        },
+      );
+      await editRow(tester, 'Архив');
+      api.onPost = (p, b) {
+        removed = true;
+        throw const ClientError('Нет доступа', 404, 'NOT_FOUND');
+      };
+      await tester.tap(find.text('Сохранить'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('Архив'), findsNothing);
+      expect(api.posts, hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'publishing a folder requires choosing its audience; scope changes need separate consent',
+    (tester) async {
+      final (:api, chat: _) = await showCatalog(
+        tester,
+        () => {
+          'folders': [folder('a', 'Архив', 5, department: '#ops')],
+          'items': [],
+        },
+      );
+      await tester.tap(find.byTooltip('Новая папка'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'Название'),
+        'Моя папка',
+      );
+      await tester.tap(find.text('Сохранить'));
+      await tester.pumpAndSettle();
+      expect(api.posts, isEmpty);
+      await tester.tap(find.text('Отмена'));
+      await tester.pumpAndSettle();
+      await editRow(tester, 'Архив');
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Общее пространство'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Сохранить'));
+      await tester.pumpAndSettle();
+      expect(api.posts, isEmpty);
+      expect(find.textContaining('Вся организация'), findsOneWidget);
+      await tester.tap(find.text('Не менять'));
+      await tester.pumpAndSettle();
+      expect(api.posts, isEmpty);
+      await tester.tap(find.text('Сохранить'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Подтвердить'));
+      await tester.pumpAndSettle();
+      expect(api.posts.single.body['department'], isNull);
+    },
+  );
+  testWidgets(
     'folder update keeps the revision of the audience opened in the form',
     (tester) async {
       final original = folder('a', 'Отчёты', 12, department: '#ops');
@@ -138,6 +200,13 @@ void main() {
       expect(find.text('Кому доступно: Операции'), findsOneWidget);
       expect(find.text('Исходный.pdf'), findsOneWidget);
       await tester.tap(find.text('Сохранить'));
+      await tester.pumpAndSettle();
+      expect(api.posts, isEmpty);
+      expect(
+        find.textContaining('Материал станет доступен: Операции'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Подтвердить'));
       await tester.pumpAndSettle();
       expect(api.uploads, isEmpty);
       expect(api.posts.single.path, '/api/resources/items/doc');

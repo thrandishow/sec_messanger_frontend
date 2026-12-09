@@ -68,3 +68,33 @@ $during = Invoke-ReceiptScenario 'during'
 $lost = 'body_42_receipt_readiness_lost'
 Check ($stable -ceq 'accepted' -and $between -ceq $lost -and $during -ceq $lost) "delayed receipt: stable=$stable between=$between during=$during"
 Write-Output 'PASS: delayed receipt accepted only while ready; rejected loss between polls and during the ID read'
+
+# The hosted smoke may click Yes only for the exact text the user would see.
+. "$PSScriptRoot/workspace-smoke.ps1"
+Check (Confirmed-Text @('Загрузить файл «памятка.bin»? Папка и аудитория: Книги — Проектный отдел (#project).') 'Загрузить файл «памятка.bin»? Папка и аудитория: Книги — Проектный отдел (#project).') 'exact upload audience'
+Check (!(Confirmed-Text @('Папка и аудитория: Книги — Вся организация.') 'Папка и аудитория: Книги — Проектный отдел (#project).')) 'reject a different audience'
+Check (!(Confirmed-Text @('Удалить «Памятка»?') 'Удалить «Книги»?')) 'reject a different delete target'
+Write-Output 'PASS: native confirmation oracle rejects wrong audiences and targets'
+
+# Earlier authenticated fixture clients can have their own legitimate writes.
+# An operation already present before the admin scenario is not GUI evidence.
+Check ((Operation-Delta @('user.update','draft.stage') @('user.update','draft.stage') 'draft.stage') -eq 0) 'old draft is not a new upload'
+Check ((Operation-Delta @('user.update','draft.stage','items.create','draft.stage') @('user.update','draft.stage') 'draft.stage') -eq 1) 'count only new operations by name'
+try { $null=Operation-Delta @('draft.stage') @('user.update','draft.stage') 'user.update'; throw 'truncated_log_accepted' }
+catch { Check ($_.Exception.Message -ceq 'workspace_operation_log_replaced') 'reject a truncated or replaced operation log' }
+Write-Output 'PASS: admin actions require a new server-observed operation after the employee scenario'
+
+# A missing/replaced HWND must not count as an empty private control or picker.
+foreach ($method in 'Read','Number') {
+    try {
+        if($method -ceq 'Read'){ $null=[WinSmoke]::Read([IntPtr]::Zero) }
+        else { $null=[WinSmoke]::Number([IntPtr]::Zero,0x18B) }
+        throw 'missing_handle_accepted'
+    } catch { Check ($_.Exception.GetBaseException().Message -ceq 'unreadable_native_control') "fail_closed_$method" }
+}
+foreach ($file in 'smoke.ps1','workspace-smoke.ps1') {
+    $issues=$null
+    $null=[System.Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/$file", [ref]$null, [ref]$issues)
+    Check ($issues.Count -eq 0) "parse_$file"
+}
+Write-Output 'PASS: missing native controls cannot certify an empty view; both desktop scripts parse'

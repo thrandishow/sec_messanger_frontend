@@ -11,6 +11,8 @@ class FixtureSocket extends Fake implements WebSocket {
   final frames = StreamController<dynamic>.broadcast(sync: true);
   final sent = <Json>[];
   @override
+  int get readyState => frames.isClosed ? WebSocket.closed : WebSocket.open;
+  @override
   StreamSubscription<dynamic> listen(
     void Function(dynamic)? onData, {
     Function? onError,
@@ -30,9 +32,14 @@ class FixtureSocket extends Fake implements WebSocket {
 }
 
 class SocketFixture extends WorkspaceFixture {
-  final socket = FixtureSocket();
+  final FixtureSocket Function() _newSocket;
+  SocketFixture([this._newSocket = FixtureSocket.new]);
+  late FixtureSocket socket = _newSocket();
   @override
-  Future<WebSocket> connect() async => socket;
+  Future<WebSocket> connect() async {
+    if (socket.frames.isClosed) socket = _newSocket();
+    return socket;
+  }
 }
 
 void main() {
@@ -56,7 +63,7 @@ void main() {
         'type': 'activity_changed',
         'ids': [51, 990],
       });
-      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
       expect(
         api.posts
             .where((c) => c.path == '/api/messages/activity')

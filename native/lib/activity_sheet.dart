@@ -54,7 +54,7 @@ class _ActivitySheetState extends State<ActivitySheet> {
   }
 
   void update() {
-    final current = (chat.catalogRevision, t.activityRevision[id] ?? 0);
+    final current = (chat.directoryRevision, t.activityRevision[id] ?? 0);
     if (!chat.isCurrent(t) || !chat.foreground || !chat.connected) {
       request++;
       revision = null;
@@ -151,6 +151,8 @@ class _ActivitySheetState extends State<ActivitySheet> {
                   'Прочитали · ${rows(detail!, 'readers').length}',
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
+                if (rows(detail!, 'readers').isEmpty)
+                  const Text('Пока никто не прочитал сообщение.'),
                 for (final r in rows(detail!, 'readers'))
                   ListTile(
                     dense: true,
@@ -159,6 +161,8 @@ class _ActivitySheetState extends State<ActivitySheet> {
                       '${dateLabel(r['readAt'])} · ${clockLabel(r['readAt'])}',
                     ),
                   ),
+                if (rows(detail!, 'reactions').isEmpty)
+                  const Text('Реакций пока нет.'),
                 for (final group in rows(detail!, 'reactions')) ...[
                   Text(
                     'Реакция ${group['emoji']}',

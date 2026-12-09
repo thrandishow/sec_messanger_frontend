@@ -131,6 +131,9 @@ void main() {
       'https://person@example.invalid/',
       'https://foo\\@example.invalid',
       'https://',
+      'https://%61.example.invalid/',
+      'https://example.invalid/a\u0001b',
+      'https://example.invalid/${'a' * 2048}',
     ]) {
       expect(resourceLink(url), isNull, reason: url);
     }

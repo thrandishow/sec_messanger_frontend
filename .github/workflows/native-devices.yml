@@ -1,0 +1,134 @@
+name: Native device packages (QA)
+on:
+  push:
+    branches: ['release-build/devices-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-devices-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: native
+
+env:
+  CI: 'true'
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+  DART_SUPPRESS_ANALYTICS: 'true'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  test:
+    name: Analyze and test the locked Flutter client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Test release packaging checks
+        run: python3 -m unittest discover -s ci -v
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24.22.2'
+          package-manager-cache: false
+      - name: Test release inventory and client versions
+        working-directory: .
+        run: node --test test/release-inventory.test.mjs test/client-release-version.test.mjs
+      - run: bash ci/setup-flutter.sh
+      - run: flutter pub get --enforce-lockfile
+      - name: Analyze locked client
+        run: flutter analyze --no-pub
+      - name: Run Flutter test suite
+        run: flutter test --no-pub
+
+  package:
+    needs: test
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: android-arm64-test-apk, runner: ubuntu-24.04}
+          - {target: android-unsigned, runner: ubuntu-24.04}
+          - {target: ios-device-unsigned, runner: macos-26}
+          - {target: ios-simulator, runner: macos-26}
+          - {target: macos, runner: macos-26}
+          - {target: windows-full-x64, runner: windows-2025}
+          - {target: linux-arm64, runner: ubuntu-24.04-arm}
+          - {target: linux-x64, runner: ubuntu-24.04}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 70
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Select Xcode 26.5 (iOS SDK 26.5)
+        if: runner.os == 'macOS'
+        run: |
+          sudo xcode-select --switch /Applications/Xcode_26.5.app/Contents/Developer
+          xcodebuild -version | grep -Fx 'Xcode 26.5'
+      - name: Select Android JDK 17
+        if: startsWith(matrix.target, 'android-')
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17.0.19+10'
+      - name: Install pinned Android SDK components and verify the Gradle distribution pin
+        if: startsWith(matrix.target, 'android-')
+        run: |
+          manager="${ANDROID_HOME:?Android SDK root is missing}/cmdline-tools/latest/bin/sdkmanager"
+          [[ -x "$manager" ]] || { echo 'Android SDK command-line tools are missing' >&2; exit 1; }
+          "$manager" 'platforms;android-35' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          wrapper=android/gradle/wrapper/gradle-wrapper.properties
+          grep -Fx 'distributionUrl=https\://services.gradle.org/distributions/gradle-9.5.0-all.zip' "$wrapper"
+          grep -Fx 'distributionSha256Sum=a3c4ba4aca8f0075688b9c5b18939fd28e8cb4357c227da5c1d9f38343791439' "$wrapper"
+      - name: Install Linux build and headless GUI dependencies
+        if: startsWith(matrix.target, 'linux-')
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang cmake ninja-build pkg-config libgtk-3-dev libsecret-1-dev libstdc++-13-dev openjdk-17-jdk-headless xvfb xauth xdotool dbus-x11 libgl1-mesa-dri
+      - run: bash ci/setup-flutter.sh
+      - run: flutter pub get --enforce-lockfile
+      - name: Build ARM64 APK; inspect alignment, identity, version and signing
+        if: startsWith(matrix.target, 'android-')
+        run: bash ci/package-android.sh "$TARGET"
+      - name: Build Apple bundle and check signing / target platform
+        if: runner.os == 'macOS'
+        run: bash ci/package-apple.sh "$TARGET"
+      - name: Build full Windows client, bundle runtime and open the extracted app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./ci/package-windows.ps1
+      - name: Build and launch archived native Linux client on Xvfb
+        if: startsWith(matrix.target, 'linux-')
+        run: |
+          flutter build linux --release --no-pub
+          bash ci/package-linux.sh "$TARGET"
+      - name: Verify the final archive, scan for private material and record SHA-256
+        run: |
+          if [[ $RUNNER_OS == Windows ]]; then python ci/verify_asset.py "$TARGET"; else python3 ci/verify_asset.py "$TARGET"; fi
+      - name: Install and launch the extracted app on a virtual iPhone (not device QA)
+        if: matrix.target == 'ios-simulator'
+        timeout-minutes: 12
+        run: python3 ci/smoke_ios_simulator.py 'iPhone 17'
+      - name: Install and launch the same archive on a virtual iPad (not device QA)
+        if: matrix.target == 'ios-simulator'
+        timeout-minutes: 12
+        run: python3 ci/smoke_ios_simulator.py 'iPad (A16)'
+      - name: Upload only after all package and launch checks have passed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shifr-${{ matrix.target }}-attempt-${{ github.run_attempt }}
+          path: native/dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

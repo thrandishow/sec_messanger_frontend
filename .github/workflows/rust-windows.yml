@@ -1,7 +1,7 @@
 name: Build Rust Windows clients
 on:
   push:
-    branches: ['release-build/rust-windows-*']
+    branches: ['release-build/rust-windows-*', 'release-build/devices-*']
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,7 +14,7 @@ jobs:
           - {target: x86_64-pc-windows-msvc, arch: x64}
           - {target: i686-pc-windows-msvc, arch: x86}
     name: Windows ${{ matrix.arch }}
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 30
     defaults:
       run:
@@ -22,26 +22,52 @@ jobs:
     env:
       RUSTFLAGS: '-C target-feature=+crt-static'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - run: rustup target add ${{ matrix.target }}
-      - run: cargo test --locked --target ${{ matrix.target }}
-      - run: cargo build --locked --release --target ${{ matrix.target }}
-      - name: Smoke test on Windows
+      - name: Locked Windows Lite tests
+        run: cargo test --locked --target ${{ matrix.target }}
+      - name: Build Windows Lite release executable
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Test the Windows smoke fixture and assertions
         shell: pwsh
         run: |
           python -m pip install --disable-pip-version-check aiohttp trustme
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./ci/smoke.ps1 -Executable "target/${{ matrix.target }}/release/shifr-windows.exe"
-      - name: Package executable
+          python -m unittest -v ci.test_fixture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./ci/test_smoke.ps1
+      - name: Verify both TLS client sessions on Windows
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/shifr-windows.exe" "dist/shifr-windows-lite-${{ matrix.arch }}.exe"
-      - uses: actions/upload-artifact@v4
+          $integration = cargo test --locked --color never --target ${{ matrix.target }} -- --ignored --test-threads=1 --format pretty --color never
+          $code = $LASTEXITCODE
+          $integration | Write-Output
+          if ($code -ne 0) { exit $code }
+          foreach ($case in @('workspace_tls_tests::workspace_crud_over_verified_tls', 'worker::tests::workspace_crud_over_verified_tls_second_device_keeps_https', 'workspace_tls_tests::workspace_crud_over_verified_tls_employee_credentials')) {
+            if (@($integration) -cnotcontains "test $case ... ok") { throw "TLS integration test did not pass: $case" }
+          }
+      - name: Smoke test on Windows
+        shell: pwsh
+        run: ./ci/smoke.ps1 -Executable "target/${{ matrix.target }}/release/shifr-windows.exe"
+      - name: Verify the tested GUI executable and record its inner digest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory dist | Out-Null
+          $tested = "target/${{ matrix.target }}/release/shifr-windows.exe"
+          $asset = "dist/shifr-windows-lite-${{ matrix.arch }}.exe"
+          Copy-Item -LiteralPath $tested -Destination $asset
+          if ((Get-FileHash $tested).Hash -ne (Get-FileHash $asset).Hash) { throw 'Packaged bytes differ from the tested EXE' }
+          python ../native/ci/verify_asset.py windows-lite-${{ matrix.arch }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload verified Windows Lite package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: shifr-windows-lite-${{ matrix.arch }}
-          path: windows-lite/dist/*.exe
+          name: shifr-windows-lite-${{ matrix.arch }}-attempt-${{ github.run_attempt }}
+          path: windows-lite/dist/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 5

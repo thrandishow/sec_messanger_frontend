@@ -41,7 +41,7 @@ unsafe extern "system" fn display_event(
                 && std::ptr::read_unaligned(std::ptr::addr_of!((*s).Data).cast::<u32>()) == 1
         }
     };
-    let _ = DISPLAY.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+    let _ = DISPLAY.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
         Some((v | 1).wrapping_add(1) | u64::from(on))
     });
     0

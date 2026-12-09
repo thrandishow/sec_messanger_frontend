@@ -1,6 +1,6 @@
 [package]
 name = "shifr-windows"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 description = "Лёгкий клиент Шифр-связи для Windows"

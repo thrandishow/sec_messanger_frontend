@@ -7,6 +7,7 @@ use crate::{
     viewport::{self, Surface},
     worker::{self, Action, Command, Event as Update},
 };
+mod workspace;
 use native_windows_derive::NwgUi;
 use nwg::NativeUi;
 use std::{
@@ -21,6 +22,7 @@ use std::{
     time::Instant,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use workspace::{Desk, DeskState, Editor};
 
 // One inspector displays one complete message. Closing or replacing it cancels queued reads.
 struct Inspection {
@@ -84,6 +86,13 @@ pub struct App {
     #[nwg_control(parent:window)]
     #[nwg_events(OnListBoxSelect:[App::select])]
     chats: nwg::ListBox<String>,
+    #[nwg_control(parent:window,text:"В сети в этой комнате")]
+    peers_label: nwg::Label,
+    #[nwg_control(parent:window)]
+    peers: nwg::ComboBox<String>,
+    #[nwg_control(parent:window,text:"Написать лично")]
+    #[nwg_events(OnButtonClick:[App::pick_participant])]
+    peer_dm: nwg::Button,
     #[nwg_control(parent:window,text:"Сообщения")]
     title: nwg::Label,
     #[nwg_control(parent:window,text:"Раньше")]
@@ -118,9 +127,31 @@ pub struct App {
     #[nwg_control(parent:window,text:"Подключить")]
     #[nwg_events(OnButtonClick:[App::reconnect])]
     retry: nwg::Button,
+    #[nwg_control(parent:window,text:"Обновить список")]
+    #[nwg_events(OnButtonClick:[App::retry_catalog])]
+    catalog_retry: nwg::Button,
     #[nwg_control(parent:window,text:"Выйти")]
     #[nwg_events(OnButtonClick:[App::logout])]
     logout_btn: nwg::Button,
+    #[nwg_control(parent:window,text:"Разделы…")]
+    #[nwg_events(OnButtonClick:[App::open_desk])]
+    desk_btn: nwg::Button,
+    #[nwg_control(parent:Some(&data.window),size:(642,482),title:"Рабочее пространство",flags:"WINDOW",center:true)]
+    #[nwg_events(OnWindowClose:[App::desk_close_event(SELF,EVT_DATA)])]
+    desk_window: nwg::Window,
+    #[nwg_partial(parent:desk_window)]
+    #[nwg_events((resources, OnButtonClick):[App::resources], (users,OnButtonClick):[App::users], (departments,OnButtonClick):[App::departments], (audit,OnButtonClick):[App::audit], (room,OnButtonClick):[App::new_room], (refresh,OnButtonClick):[App::desk_refresh], (create,OnButtonClick):[App::desk_create], (add_item,OnButtonClick):[App::new_item], (edit,OnButtonClick):[App::desk_edit], (remove,OnButtonClick):[App::desk_delete], (action,OnButtonClick):[App::desk_action], (older,OnButtonClick):[App::audit_older], (list,OnListBoxSelect):[App::desk_selection], (query,OnTextInput):[App::desk_filter], (scope,OnComboxBoxSelection):[App::desk_filter], (sort,OnComboxBoxSelection):[App::desk_filter], (kind,OnComboxBoxSelection):[App::desk_filter], (category,OnComboxBoxSelection):[App::desk_filter], (tag,OnComboxBoxSelection):[App::desk_filter])]
+    desk: Desk,
+    #[nwg_control(parent:Some(&data.desk_window),size:(560,485),title:"Редактор",flags:"WINDOW",center:true)]
+    #[nwg_events(OnWindowClose:[App::editor_close_event(SELF,EVT_DATA)])]
+    edit_window: nwg::Window,
+    #[nwg_partial(parent:edit_window)]
+    #[nwg_events((save,OnButtonClick):[App::desk_save],(cancel,OnButtonClick):[App::cancel_editor],(pick,OnButtonClick):[App::pick_document],(kind,OnComboxBoxSelection):[App::source_changed])]
+    editor: Editor,
+    desk_state: RefCell<DeskState>,
+    desk_epoch: Arc<AtomicU64>,
+    desk_focus: Cell<crate::workspace::LibraryFocus>,
+    created_room: RefCell<Option<String>>,
     #[nwg_control(parent:window,text:"Веб-клиент ↗")]
     #[nwg_events(OnButtonClick:[App::open_web])]
     web_btn: nwg::Button,
@@ -357,7 +388,11 @@ impl App {
         place!(caption, 12, 12, left - 100, 23);
         place!(web_btn, 12 + left - 100, 7, 100, 29);
         place!(search, 12, 42, left, 29);
-        place!(chats, 12, 77, left, h - 126);
+        place!(chats, 12, 77, left, h - 251);
+        place!(peers_label, 12, h - 169, left, 19);
+        place!(peers, 12, h - 148, left, 168);
+        place!(peer_dm, 12, h - 115, left, 28);
+        place!(desk_btn, 12, h - 82, left, 31);
         place!(title, x, 15, right - 162, 24);
         place!(earlier, w - 164, 8, 72, 30);
         place!(newest, w - 86, 8, 74, 30);
@@ -369,7 +404,8 @@ impl App {
         place!(draft, x, h - 89, right - 164, 34);
         place!(attach, w - 169, h - 89, 58, 34);
         place!(send_btn, w - 105, h - 89, 93, 34);
-        place!(status, 12, h - 39, w - 205, 34);
+        place!(status, 12, h - 39, w - 339, 34);
+        place!(catalog_retry, w - 322, h - 41, 126, 30);
         place!(retry, w - 189, h - 41, 100, 30);
         place!(logout_btn, w - 82, h - 41, 70, 30);
     }
@@ -422,10 +458,13 @@ impl App {
         }));
     }
     fn receive(&self) {
+        self.apply_desk_focus();
         loop {
             let next = self.rx.borrow().as_ref().and_then(|r| r.try_recv().ok());
             let Some(event) = next else { break };
             match event {
+                Update::Workspace(epoch, result) => self.desk_reply(epoch, result),
+                Update::ResourcesChanged => self.desk_resources_changed(),
                 Update::LoginError(e) => {
                     self.login_status.set_text(&e);
                     self.enter.set_enabled(true);
@@ -442,6 +481,7 @@ impl App {
                     let nick = u.nickname.clone();
                     self.state.replace(View {
                         account: Some(u),
+                        https_verified: true,
                         ..Default::default()
                     });
                     self.password.set_text("");
@@ -461,6 +501,8 @@ impl App {
                         self.scope.set(scope);
                     }
                     self.directory(d);
+                    self.desk_invalidate();
+                    self.open_created_if_visible();
                 }
                 Update::VisibleReadDone(ticket, result) => {
                     let refresh = result.as_ref().is_ok_and(|ids| {
@@ -479,9 +521,12 @@ impl App {
                 Update::DirectoryUnavailable => {
                     self.change_view();
                     self.state.borrow_mut().suspend_directory(self.draft.text());
+                    self.desk_invalidate();
                     self.hide_panel();
                     self.draft.set_text("");
                     self.title.set_text("Каталог недоступен");
+                    self.status
+                        .set_text("Каталог недоступен. Нажмите «Обновить список».");
                     self.render();
                     self.filter();
                     self.controls();
@@ -532,30 +577,61 @@ impl App {
                     }
                 }
                 Update::Connected => {
-                    self.state.borrow_mut().connected = true;
+                    let mut s = self.state.borrow_mut();
+                    s.connected = true;
+                    s.https_verified = true;
+                    if let Some(u) = &s.account {
+                        self.window
+                            .set_text(&format!("Шифр-связь — {}", u.nickname));
+                    }
+                    drop(s);
                     self.status.set_text("В сети");
+                    self.controls();
+                    self.open_created_if_visible();
+                }
+                Update::CheckingSession => {
+                    self.close_desk();
+                    self.change_view();
+                    self.hide_panel();
+                    self.state
+                        .borrow_mut()
+                        .begin_session_check(self.draft.text());
+                    self.draft.set_text("");
+                    self.search.set_text("");
+                    self.title.set_text("");
+                    self.window.set_text("Шифр-связь — Чаты");
+                    self.status.set_text("Проверяем сессию…");
+                    self.render();
+                    self.filter();
                     self.controls();
                 }
                 Update::Disconnected(e) => {
-                    self.change_view();
-                    self.hide_panel();
-                    {
-                        let mut s = self.state.borrow_mut();
-                        s.connected = false;
-                        s.joined = false;
-                        s.pending = false;
+                    let mut s = self.state.borrow_mut();
+                    s.https_verified = true; // /api/auth/me confirmed this exact account and role.
+                    if let Some(u) = &s.account {
+                        self.window
+                            .set_text(&format!("Шифр-связь — {}", u.nickname));
                     }
+                    drop(s);
                     self.status.set_text(&e);
                     self.controls();
                 }
                 Update::LoggedOut => {
+                    self.close_desk();
+                    self.created_room.take();
                     self.change_view();
                     self.hide_panel();
                     self.web_url.take();
                     self.state.replace(View::default());
                     self.draft.set_text("");
+                    self.password.set_text("");
+                    self.search.set_text("");
+                    self.title.set_text("");
+                    self.status.set_text("");
+                    self.window.set_text("Шифр-связь — Чаты");
                     self.render();
                     self.filter();
+                    self.controls();
                     self.window.set_visible(false);
                     self.enter.set_enabled(true);
                     self.login_status.set_text("Вы вышли из аккаунта.");
@@ -569,10 +645,28 @@ impl App {
                         self.controls();
                     }
                 }
-                Update::Joined(t) => {
-                    if self.state.borrow().target == t {
-                        self.state.borrow_mut().joined = true;
+                Update::Presence(t, p) => {
+                    let mut s = self.state.borrow_mut();
+                    if s.connected && s.target == t && s.directory.room(&t).is_some() {
+                        s.joined = p.joined;
+                        s.peers = p.peers.into_iter().collect();
+                        drop(s);
                         self.controls();
+                    }
+                }
+                Update::Participant(room, nick) => {
+                    let mut s = self.state.borrow_mut();
+                    if s.connected
+                        && s.joined
+                        && !s.pending
+                        && s.target == room
+                        && s.peers.contains(&nick)
+                    {
+                        if !s.directory.contains(&nick) {
+                            s.directory.conversations.push(nick.clone());
+                        }
+                        drop(s);
+                        self.open(nick);
                     }
                 }
                 Update::Chat(t, m) => {
@@ -609,11 +703,13 @@ impl App {
                     self.status.set_text("Принято сервером");
                     self.controls();
                     self.draft.set_focus();
+                    self.open_created_if_visible();
                 }
                 Update::SendError(e) => {
                     self.state.borrow_mut().pending = false;
                     self.status.set_text(&e);
                     self.controls();
+                    self.open_created_if_visible();
                 }
                 Update::Status(e) => {
                     self.status.set_text(&e);
@@ -645,7 +741,9 @@ impl App {
         self.title.set_text(&name);
         self.filter();
         self.controls();
-        if let Some(t) = first {
+        if self.created_room.borrow().is_none()
+            && let Some(t) = first
+        {
             self.open(t);
         }
     }
@@ -712,6 +810,7 @@ impl App {
         s.unseen.remove(&t);
         s.timeline = Timeline::default();
         s.joined = false;
+        s.peers.clear();
         let draft = s.drafts.remove(&t).unwrap_or_default();
         let name = s.title();
         drop(s);
@@ -723,8 +822,32 @@ impl App {
         self.controls();
         self.queue(Command::Select(t));
     }
+    fn pick_participant(&self) {
+        let s = self.state.borrow();
+        if s.connected
+            && s.joined
+            && !s.pending
+            && let Some(nick) = self.peers.selection_string()
+            && s.peers.contains(&nick)
+        {
+            self.queue(Command::PickParticipant(s.target.clone(), nick));
+        }
+    }
     fn controls(&self) {
         let s = self.state.borrow();
+        if self.peers.collection().as_slice() != s.peers.as_slice() {
+            let selected = self.peers.selection_string();
+            let next = s
+                .peers
+                .iter()
+                .position(|v| Some(v) == selected.as_ref())
+                .or((!s.peers.is_empty()).then_some(0));
+            self.peers.set_collection(s.peers.clone());
+            self.peers.set_selection(next);
+        }
+        let can_pick = s.connected && s.joined && !s.pending && !s.peers.is_empty();
+        self.peers.set_enabled(can_pick);
+        self.peer_dm.set_enabled(can_pick);
         let online = s.connected && !s.target.is_empty();
         let permitted = s.may_post();
         let can = online && (!s.target.starts_with('#') || s.joined) && !s.pending && permitted;
@@ -737,7 +860,10 @@ impl App {
         self.attach.set_enabled(can);
         self.send_btn.set_enabled(can);
         self.chats.set_enabled(!s.pending);
-        self.retry.set_enabled(!s.connected);
+        self.desk_btn.set_enabled(s.workspace_available());
+        self.catalog_retry.set_enabled(s.workspace_available());
+        self.web_btn.set_enabled(s.https_verified);
+        self.retry.set_enabled(s.https_verified && !s.connected);
         self.earlier
             .set_enabled(online && s.timeline.older.is_some());
         self.newest.set_enabled(online);
@@ -1003,11 +1129,16 @@ impl App {
         self.activity_action(Action::Read(Box::new(visible)));
     }
     fn open_web(&self) {
-        use winapi::um::{shellapi::ShellExecuteW, winuser::SW_SHOWNORMAL};
         let Some(url) = self.web_url.borrow().clone() else {
             return;
         };
-        // The authenticated session's validated HTTPS origin; no cookie, token or shell command.
+        if !self.launch_url(&url) {
+            self.status.set_text(&format!("Откройте в браузере: {url}"));
+        }
+    }
+    fn launch_url(&self, url: &reqwest::Url) -> bool {
+        use winapi::um::{shellapi::ShellExecuteW, winuser::SW_SHOWNORMAL};
+        // Callers supply only the authenticated HTTPS origin or an explicitly selected safe http(s) resource.
         let wide: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
         let open: Vec<u16> = "open".encode_utf16().chain([0]).collect();
         let result = unsafe {
@@ -1020,9 +1151,7 @@ impl App {
                 SW_SHOWNORMAL,
             )
         };
-        if result as isize <= 32 {
-            self.status.set_text(&format!("Откройте в браузере: {url}"));
-        }
+        result as isize > 32
     }
     fn send(&self) {
         if !self.send_btn.enabled() {
@@ -1083,12 +1212,33 @@ impl App {
     fn latest(&self) {
         self.queue(Command::History(self.state.borrow().target.clone(), None));
     }
+    fn open_created_if_visible(&self) {
+        let target = self
+            .state
+            .borrow()
+            .take_confirmed_room(&mut self.created_room.borrow_mut());
+        if let Some(t) = target {
+            self.close_desk();
+            self.open(t);
+        } else if self.created_room.borrow().is_some() {
+            self.status
+                .set_text("Комната создана. Нажмите «Обновить список» для перехода.");
+        }
+    }
+    fn retry_catalog(&self) {
+        if self.state.borrow().workspace_available() {
+            self.status.set_text("Обновляем каталог…");
+            self.queue(Command::RefreshCatalog);
+        }
+    }
     fn reconnect(&self) {
         self.retry.set_enabled(false);
         self.status.set_text("Подключаемся…");
         self.queue(Command::Reconnect);
     }
     fn logout(&self) {
+        self.close_desk();
+        self.created_room.take();
         self.change_view();
         self.hide_panel();
         self.queue(Command::Logout);
@@ -1106,6 +1256,25 @@ pub fn run() {
             let app = Rc::new(app);
             let weak = Rc::downgrade(&app);
             let mut guards = Vec::new();
+            for handle in [&app.desk_window.handle, &app.edit_window.handle] {
+                let weak = Rc::downgrade(&app);
+                let watch = nwg::bind_raw_event_handler(handle, 0x5D351, move |_, msg, w, l| {
+                    if let Some(app) = weak.upgrade() {
+                        app.watch_desk_focus(msg, w, l);
+                    }
+                    None
+                });
+                match watch {
+                    Ok(h) => guards.push(h),
+                    Err(_) => {
+                        nwg::error_message(
+                            "Шифр-связь",
+                            "Не удалось отслеживать доступ к рабочему пространству.",
+                        );
+                        return;
+                    }
+                }
+            }
             // Install all lifetime/scroll/text invalidators or leave automatic receipts off.
             let notifications = (|| {
                 let watches = [

@@ -1,11 +1,11 @@
 use crate::{
     activity::{Activity, ActivityDetail},
-    api::{Login, Session, Socket},
+    api::{Login, Session, SessionExpired, Socket},
     model::*,
     qa_receipts::{Code, Stage, record},
 };
 use anyhow::{Result, anyhow, bail, ensure};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, future::LocalBoxFuture};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 use tokio::{
@@ -19,8 +19,15 @@ use tokio_tungstenite::tungstenite::Message;
 mod tests;
 
 pub enum Command {
+    Workspace(
+        u64,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        crate::workspace::Work,
+    ),
+    RefreshCatalog,
     Login(Login),
     Select(String),
+    PickParticipant(String, String),
     History(String, Option<i64>),
     Send(String, String),
     Upload(String, PathBuf),
@@ -37,6 +44,8 @@ pub enum Action {
     React(&'static str, bool),
 }
 pub enum Event {
+    Workspace(u64, Result<crate::workspace::Reply, String>),
+    ResourcesChanged,
     LoginError(String),
     Account(User, Directory, reqwest::Url),
     Directory(Directory, u64),
@@ -46,11 +55,13 @@ pub enum Event {
     VisibleReadDone(u64, Result<Vec<i64>, String>),
     Activity(String, i64, Result<(Activity, ActivityDetail), String>),
     Connected,
+    CheckingSession,
     Disconnected(String),
     LoggedOut,
     History(String, Option<i64>, Page),
     Chat(String, Letter),
-    Joined(String),
+    Presence(String, Presence),
+    Participant(String, String),
     Sent(String, Option<String>),
     SendError(String),
     Status(String),
@@ -73,6 +84,13 @@ async fn write(socket: &mut Socket, value: Value) -> Result<()> {
 fn detail(e: impl std::fmt::Display) -> String {
     format!("{e:#}")
 }
+// Keep authentication failure typed until the signed-in loop has stopped using the cookie.
+fn operation<T>(result: Result<T>) -> Result<Result<T, String>> {
+    match result {
+        Err(e) if e.is::<SessionExpired>() => Err(e),
+        result => Ok(result.map_err(detail)),
+    }
+}
 
 pub async fn run(mut input: UnboundedReceiver<Command>, notify: impl Fn(Event)) {
     while let Some(command) = input.recv().await {
@@ -90,75 +108,89 @@ pub async fn run(mut input: UnboundedReceiver<Command>, notify: impl Fn(Event)) 
                 continue;
             }
         };
-        let mut directory = match session.directory().await {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = session.logout().await;
-                notify(Event::LoginError(detail(e)));
-                continue;
+        if let Err(e) = signed_in(&session, &mut input, &notify).await {
+            notify(Event::LoggedOut);
+            notify(Event::LoginError(detail(e)));
+        }
+    }
+}
+async fn signed_in(
+    session: &Session,
+    input: &mut UnboundedReceiver<Command>,
+    notify: &impl Fn(Event),
+) -> Result<()> {
+    let mut directory = session.directory().await?;
+    notify(Event::Account(
+        session.user.clone(),
+        directory.clone(),
+        session.web_url().clone(),
+    ));
+    let mut target = String::new();
+    loop {
+        let outcome = match session.socket().await {
+            Ok(mut stream) => {
+                online(
+                    session,
+                    &mut stream,
+                    &mut target,
+                    &mut directory,
+                    input,
+                    notify,
+                )
+                .await
             }
+            Err(e) => Err(e),
         };
-        notify(Event::Account(
-            session.user.clone(),
-            directory.clone(),
-            session.web_url().clone(),
-        ));
-        let mut target = String::new();
+        let reason = match outcome {
+            Ok(Exit::Logout | Exit::Closed) => return Ok(()),
+            Ok(Exit::ResetSubscription) => None,
+            Err(e) if e.is::<SessionExpired>() => return Err(e),
+            Err(e) => Some(detail(e)),
+        };
+        // Socket closure, including a clean close, says nothing about the HTTPS cookie.
+        // Hide private controls *before* waiting for the independent identity check.
+        notify(Event::CheckingSession);
+        session.verify_identity().await?;
+        let Some(reason) = reason else { continue };
+        notify(Event::Disconnected(reason));
+        refresh_directory(session, &mut directory, &mut target, 0, notify).await?;
+        // An explicit reconnect avoids repeated login attempts when the account is
+        // already online on another device, and never replays an unconfirmed send.
+        let period = Duration::from_secs(25);
+        let mut check = tokio::time::interval_at(Instant::now() + period, period);
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let outcome = match session.socket().await {
-                Ok(mut stream) => {
-                    online(
-                        &session,
-                        &mut stream,
-                        &mut target,
-                        &mut directory,
-                        &mut input,
-                        &notify,
-                    )
-                    .await
-                }
-                Err(e) => Err(e),
+            let cmd = tokio::select! {
+                _ = check.tick() => { session.verify_identity().await?; continue; }
+                cmd = input.recv() => match cmd { Some(cmd) => cmd, None => return Ok(()) },
             };
-            match outcome {
-                Ok(Exit::Logout) => break,
-                Ok(Exit::Closed) => return,
-                Ok(Exit::ResetSubscription) => {
-                    notify(Event::Disconnected(
-                        "Права изменились. Восстанавливаем подписку…".into(),
-                    ));
-                    continue; // One new socket, no replay of messages, uploads or read receipts.
+            match cmd {
+                Command::Reconnect => break,
+                Command::Logout => {
+                    session.logout().await?;
+                    notify(Event::LoggedOut);
+                    return Ok(());
                 }
-                Err(e) => notify(Event::Disconnected(detail(e))),
-            }
-            // An explicit reconnect avoids repeated login attempts when the account is
-            // already online on another device, and never replays an unconfirmed send.
-            let mut again = false;
-            while let Some(cmd) = input.recv().await {
-                match cmd {
-                    Command::Reconnect => {
-                        again = true;
-                        break;
-                    }
-                    Command::Logout => match session.logout().await {
-                        Ok(()) => {
-                            notify(Event::LoggedOut);
-                            break;
-                        }
-                        Err(e) => notify(Event::Status(detail(e))),
-                    },
-                    Command::Select(t) => target = t,
-                    Command::VisibleRead(_, _, ticket, _) => {
-                        record(Stage::Worker, Code::Offline);
-                        notify(Event::VisibleReadDone(ticket, Ok(Vec::new())))
-                    }
-                    Command::Send(..) | Command::Upload(..) => {
-                        notify(Event::SendError("Нет подключения. Текст сохранён.".into()))
-                    }
-                    _ => {}
+                Command::Workspace(n, epoch, w) => {
+                    let result = session
+                        .workspace_guarded(w, || {
+                            epoch.load(std::sync::atomic::Ordering::Acquire) == n
+                        })
+                        .await;
+                    notify(Event::Workspace(n, operation(result)?));
                 }
-            }
-            if !again {
-                break;
+                Command::RefreshCatalog => {
+                    refresh_directory(session, &mut directory, &mut target, 0, notify).await?;
+                }
+                Command::Select(t) if directory.contains(&t) => target = t,
+                Command::VisibleRead(_, _, ticket, _) => {
+                    record(Stage::Worker, Code::Offline);
+                    notify(Event::VisibleReadDone(ticket, Ok(Vec::new())))
+                }
+                Command::Send(..) | Command::Upload(..) => {
+                    notify(Event::SendError("Нет подключения. Текст сохранён.".into()))
+                }
+                _ => {}
             }
         }
     }
@@ -182,8 +214,13 @@ async fn online(
     // IDs only, never another copy of a conversation. A positive integer alone is not provenance.
     let mut delivered = Delivered::default();
     let mut ready = false;
+    let mut presence = Presence::default();
     let mut revoked_part: Option<String> = None;
     let mut pending: Option<Pending> = None;
+    // Poll workspace HTTP independently of WSS. Dropping this lane on disconnect
+    // cancels the request; an unclaimed private upload expires server-side.
+    let mut workspace_task: Option<LocalBoxFuture<'_, (u64, Result<crate::workspace::Reply>)>> =
+        None;
     let mut heartbeat = tokio::time::interval_at(
         Instant::now() + Duration::from_secs(25),
         Duration::from_secs(25),
@@ -197,6 +234,7 @@ async fn online(
             _=async { if let Some(at)=deadline {tokio::time::sleep_until(at).await} else {std::future::pending::<()>().await} }=>{
                 bail!("{}",readable_error("MESSAGE_TIMEOUT"));
             }
+            (epoch,reply)=async{workspace_task.as_mut().expect("guarded workspace future").await},if workspace_task.is_some()=>{workspace_task=None;note(Event::Workspace(epoch,operation(reply)?));}
             _=heartbeat.tick()=>{write(ws,json!({"type":"ping"})).await?;}
             frame=ws.next()=>{
                 let frame=frame.ok_or_else(||anyhow!("Соединение закрыто. Нажмите «Подключить»."))??;
@@ -212,18 +250,20 @@ async fn online(
                         refresh_directory(s, directory, target, 0,note).await?;
                         ready=true; note(Event::Connected);
                         if target.starts_with('#') {write(ws,json!({"type":"join","channel":target})).await?;}
-                        if !target.is_empty(){fetch_snapshot(s,target,scope,&mut delivered,note).await;}
+                        if !target.is_empty(){fetch_snapshot(s,target,scope,&mut delivered,note).await?;}
                     }
-                    Some("join") if v["nickname"].as_str()==Some(&s.user.nickname)=>{
-                        if let Some(room)=v["channel"].as_str(){note(Event::Joined(room.into()));}
-                    }
-                    Some("part") if v["nickname"].as_str() == Some(&s.user.nickname) => {
-                        if revoked_part.as_deref() == v["channel"].as_str() { revoked_part = None; }
+                    Some(kind @ ("names" | "join" | "part" | "quit")) if ready => {
+                        if kind == "part" && v["nickname"].as_str() == Some(&s.user.nickname)
+                            && revoked_part.as_deref() == v["channel"].as_str() { revoked_part = None; }
+                        if directory.room(target).is_some() && presence.update(target,&s.user.nickname,&v) {
+                            note(Event::Presence(target.clone(), presence.clone()));
+                        }
                     }
                     Some(kind @ ("directory_changed" | "resync")) if ready => {
                         scope=NEXT_SCOPE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                         let removed = refresh_directory(s, directory, target,if kind=="resync" {0} else {scope},note).await?;
                         if let Some(old) = removed {
+                            presence = Presence::default();
                             delivered.0.clear();
                             if old.starts_with('#') {
                                 write(ws, json!({"type":"part","channel":old})).await?;
@@ -231,8 +271,9 @@ async fn online(
                             }
                             if pending.take().is_some() { note(Event::SendError(readable_error("FORBIDDEN"))); }
                         }
-                        if kind == "resync" && !target.is_empty() { fetch_snapshot(s, target, scope,&mut delivered, note).await; }
+                        if kind == "resync" && !target.is_empty() { fetch_snapshot(s, target, scope,&mut delivered, note).await?; }
                     }
+                    Some("resources_changed") if ready => note(Event::ResourcesChanged),
                     Some("activity_changed") if ready => {
                         if let Some(ids) = v["ids"].as_array() {
                             let ids = ids.iter().filter_map(Value::as_i64).filter(|id| *id > 0).collect();
@@ -269,17 +310,41 @@ async fn online(
             cmd=input.recv()=>{
                 let Some(cmd)=cmd else{return Ok(Exit::Closed)};
                 match cmd {
+                    Command::Workspace(n,epoch,w)=>{
+                        if epoch.load(std::sync::atomic::Ordering::Acquire)==n {
+                            workspace_task=Some(Box::pin(async move{(n,s.workspace_guarded(w,||epoch.load(std::sync::atomic::Ordering::Acquire)==n).await)}));
+                        }else {note(Event::Workspace(n,Err("Каталог изменился. Откройте раздел заново.".into())));}
+
+                    }
+                    Command::RefreshCatalog if ready=>{
+                        scope=NEXT_SCOPE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                        if let Some(old)=refresh_directory(s,directory,target,scope,note).await? {
+                            presence = Presence::default();
+                            delivered.0.clear();
+                            if old.starts_with('#'){write(ws,json!({"type":"part","channel":old})).await?;revoked_part=Some(old);}
+                            if pending.take().is_some(){note(Event::SendError(readable_error("FORBIDDEN")));}
+                        }
+                    }
+                    Command::RefreshCatalog=>{},
+                    Command::PickParticipant(room, nick)=>{
+                        if ready && pending.is_none() && room == *target && directory.room(&room).is_some()
+                            && presence.joined && presence.peers.contains(&nick) {
+                            if !directory.contains(&nick) { directory.conversations.push(nick.clone()); }
+                            note(Event::Participant(room, nick));
+                        }
+                    }
                     Command::Select(new)=>{
                         if !directory.contains(&new) { continue; }
                         if *target!=new && ready && target.starts_with('#'){write(ws,json!({"type":"part","channel":target})).await?;}
                         let changed=*target!=new;*target=new; delivered.0.clear();
+                        if changed { presence = Presence::default(); }
                         if ready {
                             if changed && target.starts_with('#'){write(ws,json!({"type":"join","channel":target})).await?;}
                             scope=NEXT_SCOPE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                            fetch_snapshot(s,target,scope,&mut delivered,note).await;
+                            fetch_snapshot(s,target,scope,&mut delivered,note).await?;
                         }
                     }
-                    Command::History(t,before)=>{if ready && t==*target && directory.contains(&t) {if before.is_some(){fetch_history(s,&t,before,&mut delivered,note).await;}else{fetch_snapshot(s,&t,scope,&mut delivered,note).await;}}}
+                    Command::History(t,before)=>{if ready && t==*target && directory.contains(&t) {if before.is_some(){fetch_history(s,&t,before,&mut delivered,note).await?;}else{fetch_snapshot(s,&t,scope,&mut delivered,note).await?;}}}
                     Command::Send(t,text)=>{
                         if !directory.may_post(&t,&s.user) {note(Event::SendError(readable_error("FORBIDDEN")));continue;}
                         if !ready || t!=*target || pending.is_some() || !valid_text(&text){note(Event::SendError("Сообщение не отправлено. Проверьте соединение и текст (до 350 байт).".into()));continue;}
@@ -289,7 +354,7 @@ async fn online(
                     Command::Upload(t,path)=>{
                         if !directory.may_post(&t,&s.user) {note(Event::SendError(readable_error("FORBIDDEN")));continue;}
                         if !ready || t!=*target || pending.is_some(){note(Event::SendError("Дождитесь подключения и подтверждения отправки.".into()));continue;}
-                        match s.upload(&t,&path).await {
+                        match operation(s.upload(&t,&path).await)? {
                             Ok(file)=>{
                                 let text=format!("Документ: {}",file.name.chars().take(60).collect::<String>());
                                 write(ws,json!({"type":"message","target":t,"text":text,"attachmentId":file.id})).await?;
@@ -298,13 +363,13 @@ async fn online(
                             Err(e)=>note(Event::SendError(detail(e))),
                         }
                     }
-                    Command::Download(id,path)=>match s.download(&id,&path).await {
+                    Command::Download(id,path)=>match operation(s.download(&id,&path).await)? {
                         Ok(())=>note(Event::Status("Файл сохранён.".into())),Err(e)=>note(Event::Status(detail(e))),
                     },
                     Command::Logout=>{
-                        match s.logout().await {
+                        match operation(s.logout().await)? {
                             Ok(())=>{let _=ws.close(None).await;note(Event::LoggedOut);return Ok(Exit::Logout);}
-                            Err(e)=>note(Event::Status(detail(e))),
+                            Err(e)=>note(Event::Status(e)),
                         }
                     }
                     Command::VisibleRead(t,observed_scope,ticket,verify)=>{
@@ -322,13 +387,13 @@ async fn online(
                             record(Stage::Worker, Code::Submit);
                             let reply = s.mark_visible(&ids).await;
                             record(Stage::Worker, if reply.is_ok() { Code::Submitted } else { Code::SubmitFailed });
-                            reply.map(|()| ids).map_err(detail)
+                            operation(reply.map(|()| ids))?
                         };
                         note(Event::VisibleReadDone(ticket,result));
                     }
                     Command::Activity(t,id,action)=>{
                         if !ready || t!=*target || id<=0 || !directory.contains(&t) {continue;}
-                        let result = message_activity(s,id,action).await.map_err(detail);
+                        let result = operation(message_activity(s,id,action).await)?;
                         note(Event::Activity(t,id,result));
                     }
                     Command::Login(_)|Command::Reconnect=>{}
@@ -344,13 +409,13 @@ async fn refresh_directory(
     scope: u64,
     note: &impl Fn(Event),
 ) -> Result<Option<String>> {
-    *directory = match s.directory().await {
+    *directory = match operation(s.directory().await)? {
         Ok(next) => next,
-        Err(e) => {
+        Err(_) => {
             *directory = Directory::default();
-            target.clear();
             note(Event::DirectoryUnavailable);
-            return Err(e);
+            // Release stale subscriptions without replaying a successful room creation.
+            return Ok((!target.is_empty()).then(|| std::mem::take(target)));
         }
     };
     let removed =
@@ -406,15 +471,16 @@ async fn fetch_snapshot(
     scope: u64,
     delivered: &mut Delivered,
     note: &impl Fn(Event),
-) {
+) -> Result<()> {
     delivered.0.clear();
-    match s.history(t, None).await {
+    match operation(s.history(t, None).await)? {
         Ok(page) => {
             delivered.replace(&page, &s.user.nickname);
             note(Event::Snapshot(t.into(), page, scope));
         }
-        Err(e) => note(Event::Status(detail(e))),
+        Err(e) => note(Event::Status(e)),
     }
+    Ok(())
 }
 async fn fetch_history(
     s: &Session,
@@ -422,13 +488,14 @@ async fn fetch_history(
     before: Option<i64>,
     delivered: &mut Delivered,
     note: &impl Fn(Event),
-) {
+) -> Result<()> {
     delivered.0.clear();
-    match s.history(t, before).await {
+    match operation(s.history(t, before).await)? {
         Ok(page) => {
             delivered.replace(&page, &s.user.nickname);
             note(Event::History(t.into(), before, page));
         }
-        Err(e) => note(Event::Status(detail(e))),
+        Err(e) => note(Event::Status(e)),
     }
+    Ok(())
 }

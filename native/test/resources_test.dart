@@ -120,7 +120,9 @@ void main() {
       addTearDown(chat.dispose);
       await chat.refreshDirectory();
       final folders = <Map<String, dynamic>>[];
-      api.onGet = (_, _) => {'folders': folders, 'items': [], 'files': []};
+      api.onGet = (path, _) => path == '/api/directory'
+          ? api.directory
+          : {'folders': folders, 'items': [], 'files': []};
       api.onPost = (path, body) {
         if (path == '/api/resources/folders') {
           folders.add({'id': 'f1', 'revision': 7, ...body});

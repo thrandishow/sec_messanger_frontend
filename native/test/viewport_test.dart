@@ -10,6 +10,61 @@ import 'workspace_fixture.dart';
 
 void main() {
   testWidgets(
+    'a brief glimpse is not a read; continuously visible text earns a receipt after 550 ms',
+    (tester) async {
+      final api = WorkspaceFixture(), chat = api.asUser();
+      addTearDown(chat.dispose);
+      await chat.refreshDirectory();
+      chat.connected = true;
+      chat.active = '#team';
+      final t = chat.threads['#team']!;
+      t.merge(msg(1));
+      api.onPost = (p, b) => p.endsWith('/read')
+          ? {}
+          : {
+              'messages': [
+                for (final id in b['ids'])
+                  {
+                    'id': id,
+                    'readCount': 0,
+                    'readByMe': false,
+                    'reactions': [],
+                  },
+              ],
+            };
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: appTheme(),
+          home: Messenger(chat: chat, logout: () async {}),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(api.posts.where((p) => p.path.endsWith('/read')), isEmpty);
+      t.merge(msg(2));
+      chat.changed();
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 251));
+      await tester.pump();
+      expect(
+        api.posts
+            .where((p) => p.path.endsWith('/read'))
+            .expand((p) => p.body['ids'] as List),
+        [1],
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
+      expect(
+        api.posts
+            .where((p) => p.path.endsWith('/read'))
+            .expand((p) => p.body['ids'] as List),
+        [1, 2],
+      );
+    },
+  );
+
+  testWidgets(
     'resync keeps the open older message activity current outside the latest page',
     (tester) async {
       final api = WorkspaceFixture(), chat = api.asUser();
@@ -91,7 +146,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump(const Duration(milliseconds: 650));
       await tester.pumpAndSettle();
       expect(read, contains(49));
       expect(read, isNot(contains(50)), reason: 'own message');
@@ -102,21 +157,21 @@ void main() {
       t.merge(msg(51));
       chat.changed();
       await tester.pumpAndSettle();
-      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump(const Duration(milliseconds: 650));
       expect(read, before, reason: 'covered conversation');
       await tester.tap(find.text('Готово'));
       await tester.pumpAndSettle();
-      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump(const Duration(milliseconds: 650));
       expect(read, contains(51));
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       t.merge(msg(52));
       chat.changed();
       await tester.pumpAndSettle();
-      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump(const Duration(milliseconds: 650));
       expect(read, isNot(contains(52)));
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
-      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump(const Duration(milliseconds: 650));
       expect(read, contains(52));
       final history = tester.widget<ListView>(find.byType(ListView));
       history.controller!.jumpTo(history.controller!.position.maxScrollExtent);
@@ -124,7 +179,7 @@ void main() {
       // The first jump can refine the lazily estimated extent.
       history.controller!.jumpTo(history.controller!.position.maxScrollExtent);
       await tester.pumpAndSettle();
-      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump(const Duration(milliseconds: 650));
       expect(
         read,
         contains(1),
@@ -229,7 +284,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump(const Duration(milliseconds: 650));
       await tester.pumpAndSettle();
       expect(find.byTooltip('Отправить'), findsNothing);
       await tester.tap(find.byTooltip('Действия с сообщением'));

@@ -124,6 +124,34 @@ public static class WinSmoke {
         p.ready=p.foreground && p.restored && p.onMonitor && p.full && p.hit;
         return p;
     }
+    [DllImport("user32")] static extern IntPtr GetParent(IntPtr w);
+    [DllImport("user32")] static extern int GetDlgCtrlID(IntPtr w);
+    [DllImport("user32")] public static extern IntPtr GetDlgItem(IntPtr w,int id);
+    [DllImport("user32", CharSet=CharSet.Unicode)] static extern bool PostMessage(IntPtr w,uint msg,IntPtr wp,IntPtr lp);
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr w,StringBuilder name,int n);
+    public static void AsyncClick(IntPtr w) { if(w==IntPtr.Zero || !PostMessage(w,0xF5,IntPtr.Zero,IntPtr.Zero)) throw new Exception("post_click"); }
+    public static List<IntPtr> VisibleOrder(IntPtr parent,string cls) {
+        var all=Children(parent,cls);all.RemoveAll(w=>!IsWindowVisible(w));all.Sort((a,b)=>{Rect ra,rb;GetWindowRect(a,out ra);GetWindowRect(b,out rb);return ra.t==rb.t?ra.l.CompareTo(rb.l):ra.t.CompareTo(rb.t);});return all;
+    }
+    static void SelectionChanged(IntPtr w) { IntPtr r; Msg(GetParent(w),0x111,(IntPtr)((GetDlgCtrlID(w)&65535)|(1<<16)),w,2,2000,out r); }
+    public static bool Pick(IntPtr parent,string cls,string prefix) {
+        bool list=cls=="ListBox";
+        foreach(var c in VisibleOrder(parent,cls)) {
+            if(!IsWindowEnabled(c)) continue;
+            IntPtr i,r; if(Set(c,list?0x18Fu:0x14Cu,(IntPtr)(-1),prefix,2,1500,out i)==IntPtr.Zero || i.ToInt64()<0) continue;
+            if(Msg(c,list?0x186u:0x14Eu,i,IntPtr.Zero,2,1500,out r)!=IntPtr.Zero && r==i){SelectionChanged(c);return true;}
+        }return false;
+    }
+    public static bool MultiPick(IntPtr parent,string prefix,bool selected){
+        foreach(var c in VisibleOrder(parent,"ListBox")){IntPtr i,r;if(Set(c,0x18F,(IntPtr)(-1),prefix,2,1500,out i)!=IntPtr.Zero && i.ToInt64()>=0 && Msg(c,0x185,(IntPtr)(selected?1:0),i,2,1500,out r)!=IntPtr.Zero && r.ToInt64()!=-1) return true;}return false;
+    }
+    // Modern IFileDialog hosts the file-name EDIT under cmb13 (0x47c); older dialogs use edt1.
+    public static IntPtr FileNameEdit(IntPtr root,bool underName=false){
+        foreach(var c in Children(root,null)){int id=GetDlgCtrlID(c);var cls=new StringBuilder(80);GetClassName(c,cls,80);
+            if(cls.ToString().Equals("Edit",StringComparison.OrdinalIgnoreCase) && IsWindowVisible(c) && (underName || id==0x480)) return c;
+            var child=FileNameEdit(c,underName || id==0x47c);if(child!=IntPtr.Zero) return child;
+        }return IntPtr.Zero;
+    }
     public static bool SelectMessage(IntPtr parent,string prefix) {
         foreach(var c in Children(parent,"ComboBox")) {
             IntPtr i,chosen; if(Set(c,0x14C,(IntPtr)(-1),prefix,2,1500,out i)==IntPtr.Zero || i.ToInt64()<0) continue;
@@ -147,12 +175,18 @@ public static class WinSmoke {
         return list;
     }
     public static IntPtr Number(IntPtr w, uint msg) {
-        IntPtr result; Msg(w,msg,IntPtr.Zero,IntPtr.Zero,2,1500,out result); return result;
+        IntPtr result;
+        if(w==IntPtr.Zero || Msg(w,msg,IntPtr.Zero,IntPtr.Zero,2,1500,out result)==IntPtr.Zero)
+            throw new Exception("unreadable_native_control");
+        return result;
     }
     public static void Text(IntPtr w, string text) {
         IntPtr r; if (Set(w,12,IntPtr.Zero,text,2,1500,out r)==IntPtr.Zero) throw new Exception("WM_SETTEXT timed out");
     }
     public static string Read(IntPtr w) {
-        var buf=new StringBuilder(8192); IntPtr r; Get(w,13,(IntPtr)buf.Capacity,buf,2,1500,out r); return buf.ToString();
+        var buf=new StringBuilder(8192); IntPtr r;
+        if(w==IntPtr.Zero || Get(w,13,(IntPtr)buf.Capacity,buf,2,1500,out r)==IntPtr.Zero)
+            throw new Exception("unreadable_native_control");
+        return buf.ToString();
     }
 }
