@@ -92,7 +92,33 @@ foreach ($method in 'Read','Number') {
         throw 'missing_handle_accepted'
     } catch { Check ($_.Exception.GetBaseException().Message -ceq 'unreadable_native_control') "fail_closed_$method" }
 }
-foreach ($file in 'smoke.ps1','workspace-smoke.ps1') {
+# Exercise the real bounded poll, not just the selector on a single complete frame.
+. "$PSScriptRoot/native-form.ps1"
+function Test-FormPolling($readyAfter) {
+    $proc=$null
+    $frames=@{ count=0; sleeps=0 }
+    function Get-FormSample($kind,$root,$owner,$useAutomation) {
+        $frames.count++
+        $found=@()
+        if($frames.count -eq $readyAfter){$found=@(12,13)}
+        [pscustomobject]@{handles=$found; diagnostic="frame_$($frames.count)"; uia='not_used'}
+    }
+    function Start-Sleep($Milliseconds) {
+        $frames.sleeps++
+        if($frames.sleeps -ge 3){throw 'probe_budget'}
+    }
+    try {
+        $sample=Wait-FormControls 'login' ([IntPtr]1) ([IntPtr]::Zero) 'login_controls' 6>$null
+        return "$($frames.count):$($sample.handles -join ',')"
+    } catch {return $_.Exception.Message}
+}
+Check ((Test-FormPolling 1) -ceq '1:12,13') 'complete first frame'
+Check ((Test-FormPolling 3) -ceq '3:12,13') 'incomplete form is retried before any input'
+Check ((Test-FormPolling 0) -ceq 'probe_budget') 'no controls cannot authorize input'
+
+& python -B "$PSScriptRoot/test_native_form.py"
+if($LASTEXITCODE -ne 0){throw 'native_form_controls_failed'}
+foreach ($file in 'smoke.ps1','workspace-smoke.ps1','native-form.ps1') {
     $issues=$null
     $null=[System.Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/$file", [ref]$null, [ref]$issues)
     Check ($issues.Count -eq 0) "parse_$file"

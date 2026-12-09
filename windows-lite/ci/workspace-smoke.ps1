@@ -15,9 +15,11 @@ function DocDialog($owner,$button,$title,$path){
     $b=Wait-For {foreach($h in [WinSmoke]::VisibleOrder($owner,'Button')){if([WinSmoke]::Read($h) -eq $button -and [WinSmoke]::IsWindowEnabled($h)){return $h}}} 'document_action'
     [WinSmoke]::AsyncClick($b)
     $dialog=Wait-For {Visible-Window $title} 'document_dialog'
-    $edit=Wait-For {$h=[WinSmoke]::FileNameEdit($dialog);if($h -ne [IntPtr]::Zero){return $h}} 'document_file_name'
-    [WinSmoke]::Text($edit,$path)
-    [WinSmoke]::AsyncClick([WinSmoke]::GetDlgItem($dialog,1))
+    $field=Wait-FormControls 'picker' $dialog $owner 'document_file_name'
+    $edit=[IntPtr]([long]$field.handles[0])
+    [WinSmoke]::SetFormText($dialog,$edit,$proc.Id,0,$false,$path)
+    $accept=Wait-FormControls 'confirm' $dialog $owner 'document_accept_button'
+    [WinSmoke]::AsyncClick([IntPtr]([long]$accept.handles[0]))
     $null=Wait-For {![WinSmoke]::IsWindowVisible($dialog)} 'document_dialog_closed'
 }
 function Test-NativeWorkspace([string]$replacement) {

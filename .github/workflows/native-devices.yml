@@ -117,12 +117,18 @@ jobs:
         run: |
           if [[ $RUNNER_OS == Windows ]]; then python ci/verify_asset.py "$TARGET"; else python3 ci/verify_asset.py "$TARGET"; fi
       - name: Install and launch the extracted app on a virtual iPhone (not device QA)
+        id: ios_phone
         if: matrix.target == 'ios-simulator'
-        timeout-minutes: 12
+        # Includes cold boot, readiness, a single app launch, diagnostics and shutdown.
+        timeout-minutes: 25
         run: python3 ci/smoke_ios_simulator.py 'iPhone 17'
       - name: Install and launch the same archive on a virtual iPad (not device QA)
-        if: matrix.target == 'ios-simulator'
-        timeout-minutes: 12
+        # Collect the tablet result even if the phone smoke failed, but never
+        # use a package that did not reach the smoke steps. Either failure blocks upload.
+        if: >-
+          matrix.target == 'ios-simulator' && !cancelled() &&
+          (steps.ios_phone.outcome == 'success' || steps.ios_phone.outcome == 'failure')
+        timeout-minutes: 25
         run: python3 ci/smoke_ios_simulator.py 'iPad (A16)'
       - name: Upload only after all package and launch checks have passed
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -5,6 +5,7 @@ Add-Type -Path "$PSScriptRoot/WinSmoke.cs"
 Add-Type -AssemblyName System.Windows.Forms
 . "$PSScriptRoot/receipt-diagnostics.ps1"
 . "$PSScriptRoot/workspace-smoke.ps1"
+. "$PSScriptRoot/native-form.ps1"
 function Wait-For($Condition, $Description) {
     $script:stage = $Description
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -31,10 +32,10 @@ function Visible-Window($Title) {
 # Use the normal login controls for every fresh session, even when the process stays open.
 function Submit-SmokeLogin($name,$password) {
     $login = Wait-For { Visible-Window 'Шифр-связь — Вход' } 'login_window'
-    $fields = [WinSmoke]::VisibleOrder($login,'Edit')
-    if ($fields.Count -ne 3 -or [WinSmoke]::Number($fields[2],0xD2) -eq [IntPtr]::Zero) {throw 'missing_login_fields'}
-    [WinSmoke]::Text($fields[1],$name)
-    [WinSmoke]::Text($fields[2],$password)
+    $fields = Wait-FormControls 'login' $login ([IntPtr]::Zero) 'login_controls'
+    $nick=[IntPtr]([long]$fields.handles[0]); $secret=[IntPtr]([long]$fields.handles[1])
+    [WinSmoke]::SetFormText($login,$nick,$proc.Id,24,$false,$name)
+    [WinSmoke]::SetFormText($login,$secret,$proc.Id,128,$true,$password)
     Click-Button $login 'Войти' 'login_submit'
     return $login
 }

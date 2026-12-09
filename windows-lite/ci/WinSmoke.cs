@@ -145,12 +145,61 @@ public static class WinSmoke {
     public static bool MultiPick(IntPtr parent,string prefix,bool selected){
         foreach(var c in VisibleOrder(parent,"ListBox")){IntPtr i,r;if(Set(c,0x18F,(IntPtr)(-1),prefix,2,1500,out i)!=IntPtr.Zero && i.ToInt64()>=0 && Msg(c,0x185,(IntPtr)(selected?1:0),i,2,1500,out r)!=IntPtr.Zero && r.ToInt64()!=-1) return true;}return false;
     }
-    // Modern IFileDialog hosts the file-name EDIT under cmb13 (0x47c); older dialogs use edt1.
-    public static IntPtr FileNameEdit(IntPtr root,bool underName=false){
-        foreach(var c in Children(root,null)){int id=GetDlgCtrlID(c);var cls=new StringBuilder(80);GetClassName(c,cls,80);
-            if(cls.ToString().Equals("Edit",StringComparison.OrdinalIgnoreCase) && IsWindowVisible(c) && (underName || id==0x480)) return c;
-            var child=FileNameEdit(c,underName || id==0x47c);if(child!=IntPtr.Zero) return child;
-        }return IntPtr.Zero;
+    [DllImport("user32", EntryPoint="GetWindowLongW", SetLastError=true)] static extern int WindowLong(IntPtr w,int index);
+    [DllImport("user32")] static extern IntPtr GetWindow(IntPtr w,uint cmd);
+    [DllImport("user32")] static extern bool IsChild(IntPtr parent,IntPtr w);
+    public sealed class ControlInfo {
+        public long hwnd,parent;
+        public string cls;
+        public int id,limit=-1,mask=-1;
+        public bool owned,visible,enabled,ownerOwned,addressSet;
+        public uint style;
+    }
+    static string ClassOf(IntPtr w) {
+        var b=new StringBuilder(128); GetClassName(w,b,b.Capacity); return b.ToString();
+    }
+    // Revalidate at the write boundary; discovery can span multiple polls.
+    public static void SetFormText(IntPtr root,IntPtr w,uint pid,int limit,bool password,string value) {
+        if(!Owned(root,pid) || !Owned(w,pid) || !IsWindowVisible(root) || !IsWindowEnabled(root) ||
+           !IsChild(root,w) || !IsWindowVisible(w) || !IsWindowEnabled(w) ||
+           !ClassOf(w).Equals("Edit",StringComparison.OrdinalIgnoreCase)) throw new Exception("form_edit_changed");
+        uint style=unchecked((uint)WindowLong(w,-16)); int mask=Query(w,0xD2,0);
+        if(style==0 || (style&0x804)!=0 || (password ? mask<=0 : mask!=0 || (style&0x20)!=0) ||
+           (limit>0 && (GetParent(w)!=root || Query(w,0xD5,0)!=limit))) throw new Exception("form_edit_role_changed");
+        IntPtr r;
+        if(Set(w,12,IntPtr.Zero,value,2,1500,out r)==IntPtr.Zero || r==IntPtr.Zero) throw new Exception("form_edit_write_failed");
+    }
+    // Snapshot only topology and non-text properties. No WM_GETTEXT, UIA Name or Value.
+    public static List<ControlInfo> FormControls(IntPtr root,uint pid,bool login) {
+        var rows=new List<ControlInfo>(); var todo=new Queue<IntPtr>();
+        var seen=new HashSet<IntPtr>(); todo.Enqueue(root);
+        while(todo.Count>0) {
+            var w=todo.Dequeue(); if(!seen.Add(w)) continue;
+            var c=new ControlInfo { hwnd=w.ToInt64(), cls="Other", owned=Owned(w,pid) }; rows.Add(c);
+            if(!c.owned || (w!=root && !IsChild(root,w))) { c.owned=false; continue; }
+            IntPtr parent=w==root ? GetWindow(w,4) : GetParent(w); // GW_OWNER for the top-level dialog
+            c.parent=parent.ToInt64(); c.ownerOwned=w==root && Owned(parent,pid);
+            c.cls=ClassOf(w); c.id=w==root ? 0 : GetDlgCtrlID(w);
+            c.visible=IsWindowVisible(w); c.enabled=IsWindowEnabled(w);
+            c.style=unchecked((uint)WindowLong(w,-16)); // GWL_STYLE is 32-bit on both targets
+            if(login && w!=root && c.cls.Equals("Edit",StringComparison.OrdinalIgnoreCase)) {
+                c.limit=Query(w,0xD5,0); // EM_GETLIMITTEXT, not the length of the entered text
+                int ch=Query(w,0xD2,0); c.mask=ch<0 ? -1 : ch==0 ? 0 : 1;
+            }
+            if(!login || w==root) foreach(var child in Children(w,null)) todo.Enqueue(child);
+        }
+        if(login) {
+            // App::start loads the saved address after building/binding the UI. Only inspect
+            // presence after the masked password and nickname are positively identified.
+            var edits=rows.FindAll(c=>c.parent==root.ToInt64() && c.owned && c.visible && c.enabled &&
+                c.cls.Equals("Edit",StringComparison.OrdinalIgnoreCase));
+            var plain=edits.FindAll(c=>c.mask==0 && (c.style&0x20)==0);
+            var address=plain.FindAll(c=>c.limit>0 && c.limit!=24);
+            if(edits.Count==3 && edits.Exists(c=>c.mask==1 && c.limit==128) && plain.Count==2 &&
+               plain.Exists(c=>c.limit==24) && address.Count==1)
+                address[0].addressSet=Query(new IntPtr(address[0].hwnd),0x0e,0)>0; // WM_GETTEXTLENGTH as one bit
+        }
+        return rows;
     }
     public static bool SelectMessage(IntPtr parent,string prefix) {
         foreach(var c in Children(parent,"ComboBox")) {

@@ -13,7 +13,10 @@ import subprocess
 import tarfile
 import zipfile
 
-import apple_macho
+if __package__:
+    from . import apple_macho  # Imported by the Android packager as ci.verify_asset.
+else:
+    import apple_macho  # Direct script execution and standalone release staging.
 
 ASSETS = {
     'android-arm64-test-apk': 'shifr-android-arm64-test-debug.apk',

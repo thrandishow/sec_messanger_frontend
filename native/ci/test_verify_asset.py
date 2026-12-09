@@ -130,6 +130,23 @@ class AssetGateTests(unittest.TestCase):
             row, = json.loads(Path('dist/inventory.json').read_text())
             self.assertEqual((row['source'],row['runId'],row['runAttempt']), (sha,123,2))
 
+    def test_packager_version_query_and_verifier_cli_from_native_root(self):
+        import subprocess
+        import sys
+
+        native = Path(__file__).resolve().parents[1]
+        # Discovery puts ci/ on sys.path; the real APK packaging shell does not.
+        # Isolate both entry points from the caller's PYTHONPATH and installed site packages.
+        python = [sys.executable, '-B', '-E', '-S']
+        query = 'from ci.verify_asset import version;print(*version("pubspec.yaml"))'
+        result = subprocess.run([*python, '-c', query], cwd=native, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), list(gate.version(native / 'pubspec.yaml')))
+        cli = subprocess.run([*python, 'ci/verify_asset.py', '--help'], cwd=native,
+                             text=True, capture_output=True)
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertIn('android-unsigned', cli.stdout)
+
     def test_version_is_read_from_project_not_filename(self):
         spec = Path(self.work.name) / 'pubspec.yaml'
         spec.write_text('name: test\nversion: 1.2.3+45\n')
