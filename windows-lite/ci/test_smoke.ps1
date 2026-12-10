@@ -38,6 +38,23 @@ $fitted = [WinSmoke]::Fit([WinSmoke+Rect]::new(-950,100,150,650), $work)
 Check ($fitted.l -eq -900 -and $fitted.t -eq 30 -and $fitted.r -eq -100 -and $fitted.b -eq 580) 'clamp window to offset work area'
 Write-Output 'PASS: receipt stderr filter, output budget, body geometry and work area'
 
+# CB_ERR can look nonnegative in a pointer-sized result. Matching two errors
+# is not a successful pick, and a valid index alone does not identify the row.
+Check (![WinSmoke]::ValidPickerIndex(-1,42)) 'signed CB_ERR'
+Check (![WinSmoke]::ValidPickerIndex(4294967295L,42)) 'widened CB_ERR'
+Check (![WinSmoke]::ValidPickerIndex(42,42)) 'past last item'
+Check (![WinSmoke]::ValidPickerIndex(0,0)) 'empty combo'
+Check ([WinSmoke]::ValidPickerIndex(0,1)) 'first item is not failure'
+Check ([WinSmoke]::ValidPickerIndex(41,42)) 'last valid item'
+Check ([WinSmoke]::PickerReadback(41,41,'row','row')) 'same index and label'
+Check (![WinSmoke]::PickerReadback(41,40,'row','row')) 'selection changed'
+Check (![WinSmoke]::PickerReadback(41,41,'ROW','row')) 'index reused for another label'
+Check (![WinSmoke]::PickerReadback(-1,-1,'row','row')) 'two errors cannot certify selection'
+Check ([WinSmoke]::InspectorBody("header`r`n🦀`r`n`r`n",'🦀')) 'complete fixture body'
+foreach ($bad in "header`r`nprefix 🦀`r`n`r`n", "header`r`n🦀 extra`r`n`r`n", "header`r`n🦀`r`n`r`nother`r`n`r`n", "🦀`r`n`r`n") {
+    Check (![WinSmoke]::InspectorBody($bad,'🦀')) 'reject a substring, label or multiple bodies'
+}
+
 # Load the actual polling functions without starting the Windows client or fixture.
 $smoke = [System.Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/smoke.ps1", [ref]$null, [ref]$null)
 foreach ($name in 'Wait-For','Wait-BodyReceipt') {

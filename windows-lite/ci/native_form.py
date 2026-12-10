@@ -48,13 +48,29 @@ def select(kind, controls, owner=0, semantic=0):
                    and c.owned and c.visible and c.enabled]
         return tuple(buttons) if len(buttons) == 1 else ()
     by_handle = {c.hwnd: c for c in controls}
+    def shell_filename(c):
+        # The hosted shell uses an unnamed editable dropdown rather than cmb13.
+        # Require its exact branch under the dialog's main view, never a search
+        # or breadcrumb field. The traversal below also checks each ancestor.
+        if c.id != 1001:
+            return False
+        combo = by_handle.get(c.parent)
+        if not combo or combo.cls != 'ComboBox' or combo.id != 0 or (combo.style & 3) != 2:
+            return False
+        parent = combo
+        for cls in ('FloatNotifySink', 'DirectUIHWND', 'DUIViewWndClassName'):
+            parent = by_handle.get(parent.parent)
+            if not parent or parent.cls != cls:
+                return False
+        return parent.parent == top.hwnd
+
     hits = []
     for c in children:
         if not usable(c) or c.style & 0x20:
             continue
         # edt1 (classic), an EDIT under cmb13, or the unique EDIT supplied
         # by UI Automation's FileNameControlHost. Never trust edit ID 1001 alone.
-        named = c.hwnd == semantic or (c.id == 0x480 and c.parent == top.hwnd)
+        named = c.hwnd == semantic or (c.id == 0x480 and c.parent == top.hwnd) or shell_filename(c)
         p = c
         seen = set()
         while p.parent != top.hwnd:

@@ -17,12 +17,13 @@ function Wait-For($Condition, $Description) {
     } until ($watch.Elapsed.TotalSeconds -gt 25)
     throw "Timeout: stage=$Description elapsed_ms=$($watch.ElapsedMilliseconds)"
 }
-function Click-Button($Parent, $Label, $StageName) {
+function Click-Button($Parent, $Label, $StageName, [scriptblock]$BeforeClick) {
     $b = Wait-For {
         foreach ($child in [WinSmoke]::Children($Parent,'Button')) {
             if ([WinSmoke]::IsWindowVisible($child) -and [WinSmoke]::IsWindowEnabled($child) -and [WinSmoke]::Read($child) -eq $Label) {return $child}
         }
     } $StageName
+    if($BeforeClick){ & $BeforeClick }
     $null = [WinSmoke]::Number($b,0xF5)
 }
 function Visible-Window($Title) {
@@ -144,14 +145,38 @@ try {
     })
     Wait-BodyReceipt 42
     Assert-Ids @(42) # Old body #1 is above the viewport; intervening messages are our own.
-    if (![WinSmoke]::SelectMessage($chat,'#1 ·')) {throw 'Cannot select offscreen message in the picker'}
+    $stage='inspector_picker_select'
+    $offscreenBody='Offscreen inspector-only 🦀'
+    $pickerLabel="#1 · colleague: $offscreenBody"
+    [int]$wideMisses=0
+    $picker=[WinSmoke]::SelectMessage($chat,$proc.Id,$pickerLabel,[ref]$wideMisses)
+    Write-Host "SMOKE inspector picker_selected=1 widened_misses=$wideMisses"
     Start-Sleep -Milliseconds 1200
     Assert-Ids @(42) # A picker label is not a displayed message body.
-    Click-Button $chat 'Сведения…' 'inspector_open'
+    Click-Button $chat 'Сведения…' 'inspector_open' {
+        # After the dwell and button discovery, verify without resetting the selection.
+        if(![WinSmoke]::MessageSelected($chat,$picker,$proc.Id,$pickerLabel)){throw 'inspector_picker_changed'}
+    }
     $panel=Wait-For { Visible-Window 'Сведения о сообщении' } 'inspector'
     Focus-Window $panel
-    $probeTop=$panel; $probeEdit=[IntPtr]::Zero; $probeText='Offscreen inspector-only 🦀'
-    $probeEdit=Wait-For { Find-Text $probeText $panel } 'inspector_body_edit'
+    $probeTop=$panel; $probeEdit=[IntPtr]::Zero; $probeText=$offscreenBody
+    $inspectorSample=@{edits=0; nonempty=0; previous_body=$false}
+    $probeEdit=Wait-For {
+        $inspectorSample.edits=0; $inspectorSample.nonempty=0; $inspectorSample.previous_body=$false
+        $matched=[IntPtr]::Zero
+        foreach($edit in [WinSmoke]::Children($panel,'Edit')) {
+            if(![WinSmoke]::Owned($edit,$proc.Id) -or ![WinSmoke]::IsWindowVisible($edit)){continue}
+            $inspectorSample.edits++
+            $value=[WinSmoke]::Read($edit)
+            if($value.Length){$inspectorSample.nonempty++}
+            if([WinSmoke]::InspectorBody($value,'Test history 🙂 visible body')){$inspectorSample.previous_body=$true}
+            if([WinSmoke]::InspectorBody($value,$probeText)){
+                if($matched -ne [IntPtr]::Zero){throw 'inspector_body_ambiguous'}
+                $matched=$edit
+            }
+        }
+        if($matched -ne [IntPtr]::Zero){return $matched}
+    } 'inspector_body_edit'
     Wait-BodyReceipt 1
     $probeEdit=[IntPtr]::Zero
     Assert-Ids @(42,1)
@@ -261,6 +286,9 @@ try {
 } catch {
     $failed = $true
     Write-Host "SMOKE stage=$stage cover_destroyed=$([WinSmoke]::CoverDestroyed)"
+    if ($stage -ceq 'inspector_body_edit' -and $inspectorSample) {
+        Write-Host "SMOKE inspector edits=$($inspectorSample.edits) nonempty=$($inspectorSample.nonempty) previous_body=$($inspectorSample.previous_body)"
+    }
     if ($probeEdit -ne [IntPtr]::Zero -and $proc -and !$proc.HasExited) {
         try { Write-Host "SMOKE $(Get-BodyProbe)" } catch { Write-Host 'SMOKE probe_failed=1' }
     }

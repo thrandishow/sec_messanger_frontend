@@ -201,11 +201,53 @@ public static class WinSmoke {
         }
         return rows;
     }
-    public static bool SelectMessage(IntPtr parent,string prefix) {
+    // CB_* return item indices, not HWNDs. Never feed a pointer-sized CB_ERR
+    // (including 0x00000000ffffffff) back to CB_SETCURSEL as an item.
+    public static bool ValidPickerIndex(long index,int count) { return index>=0 && index<count; }
+    public static bool PickerReadback(long found,int current,string actual,string expected) {
+        return found>=0 && current==found && String.Equals(actual,expected,StringComparison.Ordinal);
+    }
+    static bool EligiblePicker(IntPtr parent,IntPtr w,uint pid) {
+        return Owned(parent,pid) && Owned(w,pid) && GetParent(w)==parent && IsWindowVisible(w) &&
+               IsWindowEnabled(w) && ClassOf(w).Equals("ComboBox",StringComparison.OrdinalIgnoreCase);
+    }
+    static long MessageIndex(IntPtr w,string label) {
+        IntPtr raw;
+        if(Set(w,0x158,(IntPtr)(-1),label,2,1500,out raw)==IntPtr.Zero) // CB_FINDSTRINGEXACT
+            throw new Exception("message_picker_lookup_unreadable");
+        return raw.ToInt64();
+    }
+    public static bool MessageSelected(IntPtr parent,IntPtr w,uint pid,string label) {
+        if(!EligiblePicker(parent,w,pid)) return false;
+        long found=MessageIndex(w,label);
+        return ValidPickerIndex(found,Query(w,0x146,0)) && // CB_GETCOUNT
+               PickerReadback(found,Query(w,0x147,0),Read(w),label); // CB_GETCURSEL + bounded WM_GETTEXT
+    }
+    public static IntPtr SelectMessage(IntPtr parent,uint pid,string label,out int wideMisses) {
+        wideMisses=0;
+        if(!Owned(parent,pid)) throw new Exception("message_picker_wrong_owner");
+        IntPtr picker=IntPtr.Zero;
         foreach(var c in Children(parent,"ComboBox")) {
-            IntPtr i,chosen; if(Set(c,0x14C,(IntPtr)(-1),prefix,2,1500,out i)==IntPtr.Zero || i.ToInt64()<0) continue;
-            if(Msg(c,0x14E,i,IntPtr.Zero,2,1500,out chosen)!=IntPtr.Zero && chosen==i)return true;
-        } return false;
+            if(!EligiblePicker(parent,c,pid)) continue;
+            long found=MessageIndex(c,label);
+            if(found==UInt32.MaxValue) wideMisses++;
+            if(!ValidPickerIndex(found,Query(c,0x146,0))) continue;
+            if(picker!=IntPtr.Zero) throw new Exception("message_picker_ambiguous");
+            picker=c;
+        }
+        if(!EligiblePicker(parent,picker,pid)) throw new Exception("message_picker_absent");
+        long index=MessageIndex(picker,label); IntPtr chosen;
+        if(!ValidPickerIndex(index,Query(picker,0x146,0)) ||
+           Msg(picker,0x14E,(IntPtr)index,IntPtr.Zero,2,1500,out chosen)==IntPtr.Zero ||
+           chosen.ToInt64()!=index || !MessageSelected(parent,picker,pid,label))
+            throw new Exception("message_picker_readback_failed");
+        return picker;
+    }
+    // Transcript::render emits one header and CRLF CRLF after each body. A
+    // matching substring in activity details or a different body is not proof.
+    public static bool InspectorBody(string transcript,string body) {
+        int end=transcript.IndexOf("\r\n",StringComparison.Ordinal);
+        return end>0 && String.Equals(transcript.Substring(end+2),body+"\r\n\r\n",StringComparison.Ordinal);
     }
     [DllImport("user32")] public static extern bool IsWindowEnabled(IntPtr w);
     [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr w);

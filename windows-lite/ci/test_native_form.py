@@ -55,6 +55,33 @@ class PickerControls(unittest.TestCase):
         self.assertEqual(self.choose(self.search, replace(self.combo, id=0), self.edit, semantic=4), (4,))
         self.assertFalse(self.choose(self.search, replace(self.combo, id=0), self.edit))
 
+    def test_shell_filename_without_uia_or_classic_id(self):
+        # Reduced layout from a real hosted Save dialog; two other branches are
+        # the file-type list and the (hidden) address bar edit, not filenames.
+        dui = Control(10, 1, 'DUIViewWndClassName')
+        shell = Control(11, 10, 'DirectUIHWND')
+        sink = Control(12, 11, 'FloatNotifySink')
+        combo = Control(13, 12, 'ComboBox', style=0x50010242)
+        edit = Control(14, 13, 'Edit', id=1001, style=0x50000380)
+        types = Control(15, 11, 'FloatNotifySink')
+        type_list = Control(16, 15, 'ComboBox', style=0x50030203)
+        addr = Control(17, 1, 'ComboBoxEx32', id=41477, visible=False)
+        addr_combo = Control(18, 17, 'ComboBox', id=41477, visible=False)
+        addr_edit = Control(19, 18, 'Edit', id=41477, visible=False)
+        def probe(chain, *extra, semantic=0):
+            return select('picker', [self.top, *chain, types, type_list, addr, addr_combo, addr_edit, *extra], self.owner, semantic)
+        chain = [dui, shell, sink, combo, edit]
+        self.assertEqual(probe(chain), (14,))
+        for pos, changes in [(0, dict(cls='Other')), (1, dict(parent=1)),
+                             (2, dict(cls='SearchBox')), (2, dict(owned=False)),
+                             (3, dict(id=41477)), (3, dict(style=0x50030203)),
+                             (4, dict(id=2)), (4, dict(cls='Button'))]:
+            mutated = chain.copy(); mutated[pos] = replace(chain[pos], **changes)
+            with self.subTest(pos=pos, changes=changes):
+                self.assertFalse(probe(mutated))
+        self.assertFalse(probe(chain, replace(edit, hwnd=20)))
+        self.assertFalse(probe(chain, replace(self.search, parent=1), semantic=self.search.hwnd))
+
     def test_class_names_are_case_insensitive(self):
         self.assertEqual(self.choose(replace(self.combo, cls="COMBOBOX"), replace(self.edit, cls="EDIT")), (4,))
 
