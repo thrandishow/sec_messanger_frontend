@@ -4,6 +4,7 @@ import { Download, FileText, Plus } from 'lucide-react';
 import { api, ApiError, fileUrl, requestError } from '@/lib/api';
 import type { Attachment, Department, Role, User } from '@/lib/protocol';
 import { Modal } from './modal';
+import { ServerStatus } from './server-status';
 
 const roles: Record<Role, string> = { admin: 'Администратор', moderator: 'Модератор', member: 'Сотрудник' };
 const sizeLabel = (size: number) => size < 1024 * 1024 ? `${Math.ceil(size / 1024)} КиБ` : `${(size / 1024 / 1024).toFixed(1)} МиБ`;
@@ -17,7 +18,7 @@ const actions: Record<string, string> = { 'auth.login': 'Вход', 'auth.login_
   'user.create': 'Создание аккаунта', 'user.update': 'Изменение аккаунта', 'file.upload': 'Загрузка файла',
   'file.download': 'Скачивание файла', 'resource.delete': 'Удаление ресурса', 'department.create': 'Создание отдела', 'department.update': 'Изменение отдела', 'room.create': 'Создание комнаты', 'admin.bootstrap': 'Первый администратор' };
 export function Administration({ onClose, onChanged }: { onClose: () => void; onChanged: () => void }) {
-  const [tab, setTab] = useState<'users' | 'departments' | 'audit'>('users');
+  const [tab, setTab] = useState<'users' | 'departments' | 'audit' | 'server'>('users');
   const [users, setUsers] = useState<User[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [editingDepartment, setEditingDepartment] = useState<(Department & {originalMembers:string[]}) | null>(null);
@@ -64,8 +65,9 @@ export function Administration({ onClose, onChanged }: { onClose: () => void; on
     });
   }
   return <Modal title="Управление организацией" onClose={onClose}>
-    <div className="org-tabs" role="group" aria-label="Раздел администрирования">{(['users', 'departments', 'audit'] as const).map(t => <button key={t} className={tab === t ? 'selected' : ''} onClick={() => { setTab(t); if (t === 'audit') void run(() => loadAudit()); }}>{({ users: 'Сотрудники', departments: 'Отделы', audit: 'Аудит' })[t]}</button>)}</div>
+    <div className="org-tabs" role="group" aria-label="Раздел администрирования">{(['users', 'departments', 'audit', 'server'] as const).map(t => <button key={t} className={tab === t ? 'selected' : ''} onClick={() => { setTab(t); if (t === 'audit') void run(() => loadAudit()); }}>{({ users: 'Сотрудники', departments: 'Отделы', audit: 'Аудит', server: 'Состояние сервера' })[t]}</button>)}</div>
     {error && <p className="form-error" role="alert">{error}</p>}{notice && <p role="status" className="org-notice">{notice}</p>}
+    {tab === 'server' && <ServerStatus />}
     {tab === 'users' && <>
       <h3>{editing ? `Изменить ${editing.nickname}` : 'Создать аккаунт'}</h3>
       <form onSubmit={submitUser} key={editing?.id ?? 'new'}>

@@ -240,3 +240,23 @@ a { color: var(--blue); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; scroll-behavior: auto !important; }
 }
+
+/* Server diagnostics in the administration dialog */
+.org-tabs { flex-wrap: wrap; }
+.org-tabs button { flex-basis: 21%; min-width: 88px; }
+.status-toolbar, .server-address, .server-status dl > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.status-toolbar { color: var(--muted); font-size: .88rem; }
+.status-toolbar .secondary-button { margin: 0; width: auto; }
+.server-address { margin-top: 12px; border-radius: 12px; background: var(--surface); padding: 14px; }
+.server-address code { display: block; margin: 6px 0; overflow-wrap: anywhere; user-select: all; color: var(--blue-hover); }
+.server-address small { color: #50636d; }
+.server-address svg { flex: none; border-radius: 6px; }
+.server-status dl > div { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.server-status dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.server-status .probe-ok { color: #187342; }
+.server-status .probe-failed { color: #ac321e; font-weight: 600; }
+@media (max-width: 480px) {
+  .org-tabs button { flex-basis: 46%; }
+  .server-address { flex-direction: column; }
+  .server-status dl { font-size: .88rem; }
+}
